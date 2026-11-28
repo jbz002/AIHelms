@@ -987,6 +987,7 @@ def _serialize_server(server: McpServer) -> dict:
         "sync_to_litellm": server.sync_to_litellm,
         "is_public": bool(server.is_public),
         "public_reason": server.public_reason,
+        "allow_machine_delegation": bool(server.allow_machine_delegation),
         "security_status": server.security_status,
         "security_decision": server.security_decision,
         "security_severity": server.security_severity,

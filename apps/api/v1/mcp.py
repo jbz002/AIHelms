@@ -92,6 +92,9 @@ class UpdateServerRequest(BaseModel):
     sync_to_litellm: bool | None = None
     is_public: bool | None = None
     public_reason: str | None = Field(None, max_length=500)
+    # P2：是否允许服务账号代人类调用（默认 false）。改动会触发全量重编译 → bump 策略版本，
+    # PDP 的元数据缓存随之失效（缓存键里带版本号）。
+    allow_machine_delegation: bool | None = None
 
 
 class UpdateToolBillingRequest(BaseModel):
