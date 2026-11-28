@@ -99,11 +99,129 @@ def _cache_put(key: tuple, decision: Decision) -> None:
     _CACHE[key] = (time.monotonic() + CACHE_TTL_SECONDS, decision)
 
 
+# 元数据与授权集也按 policy_version 缓存：这两段才是 miss 路径的大头
+# （prod 实测：元数据 4.4ms + 授权编译 8.8ms，占 miss 路径的九成）。
+# 撤销/发布/审核态变更都会 bump policy_version，键一变自然失效；
+# TTL 只用于兜住「没 bump 版本的改动」与内存回收。
+_META_CACHE: dict[tuple[str, int], tuple] = {}
+_AUTHZ_CACHE: dict[tuple[int, int], tuple] = {}
+
+_MISSING = object()
+
+
+def _ttl_get(store: dict, key: tuple):
+    hit = store.get(key)
+    if hit is None:
+        return _MISSING
+    expires_at, value = hit
+    if expires_at < time.monotonic():
+        store.pop(key, None)
+        return _MISSING
+    return value
+
+
+def _ttl_put(store: dict, key: tuple, value) -> None:
+    if len(store) > 5000:  # 兜底清理，避免长跑进程无限增长
+        now = time.monotonic()
+        for k in [k for k, (exp, _) in store.items() if exp < now]:
+            store.pop(k, None)
+        if len(store) > 5000:
+            store.clear()  # 全是新鲜条目：宁可重算，也不无限涨
+    store[key] = (time.monotonic() + CACHE_TTL_SECONDS, value)
+
+
 def clear_cache() -> None:
     _CACHE.clear()
+    _META_CACHE.clear()
+    _AUTHZ_CACHE.clear()
 
 
 # ─── 判定 ────────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ToolMeta:
+    tool_name: str
+    tool_key: str | None
+    is_active: bool
+    review_status: str
+    risk_level: str
+
+
+@dataclass(frozen=True)
+class ServerMeta:
+    """一次判定需要的全部静态信息（不持有 ORM 对象，跨 session 缓存安全）。"""
+
+    id: int
+    server_name: str
+    online: bool
+    is_public: bool
+    allow_machine_delegation: bool
+    tools: dict[str, ToolMeta]
+
+# server 不存在时缓存这个占位（而不是 None）——None 在 _decide 里表示「没传」，
+# 两者混用会让「下线 server」每次都重新查一遍元数据。
+_OFFLINE_META = ServerMeta(
+    id=0,
+    server_name="",
+    online=False,
+    is_public=False,
+    allow_machine_delegation=False,
+    tools={},
+)
+
+
+async def _load_meta(session: AsyncSession, server_name: str) -> ServerMeta | None:
+    server = await mcp_repo.find_server_by_name(session, server_name)
+    if server is None:
+        return None
+    tools = {
+        item.tool_name: ToolMeta(
+            tool_name=item.tool_name,
+            tool_key=item.tool_key,
+            is_active=bool(item.is_active),
+            review_status=item.review_status or "approved",
+            risk_level=item.risk_level or "read",
+        )
+        for item in await mcp_repo.find_tools_by_server(session, server.id)
+    }
+    return ServerMeta(
+        id=server.id,
+        server_name=server.server_name,
+        online=bool(
+            server.is_published
+            and not server.requires_approval
+            and server.sync_to_litellm
+        ),
+        is_public=bool(server.is_public),
+        allow_machine_delegation=bool(server.allow_machine_delegation),
+        tools=tools,
+    )
+
+
+async def _meta_for(
+    session: AsyncSession, server_name: str, policy_version: int | None
+) -> ServerMeta | None:
+    key = (server_name, policy_version or 0)
+    hit = _ttl_get(_META_CACHE, key)
+    if hit is not _MISSING:
+        return hit
+    meta = await _load_meta(session, server_name)
+    cached = _OFFLINE_META if meta is None else meta
+    _ttl_put(_META_CACHE, key, cached)
+    return cached
+
+
+async def _authorization_for(
+    session: AsyncSession, user_id: int, policy_version: int | None
+) -> tuple[set[int], dict[int, set[str]]]:
+    key = (user_id, policy_version or 0)
+    hit = _ttl_get(_AUTHZ_CACHE, key)
+    if hit is not _MISSING:
+        return hit
+    value = await _user_authorization(session, user_id)
+    _ttl_put(_AUTHZ_CACHE, key, value)
+    return value
 
 
 async def _user_authorization(
@@ -153,6 +271,7 @@ async def _decide(
     server_name: str,
     tool_name: str | None,
     policy_version: int | None,
+    meta: ServerMeta | None = None,
 ) -> Decision:
     tool_risk: str | None = None
 
@@ -166,25 +285,17 @@ async def _decide(
             **kw,
         )
 
-    server = await mcp_repo.find_server_by_name(session, server_name)
-    if (
-        server is None
-        or not server.is_published
-        or server.requires_approval
-        or not server.sync_to_litellm
-    ):
+    if meta is None:
+        meta = await _load_meta(session, server_name)
+    if meta is None or not meta.online:
         return deny(R_SERVER_OFFLINE)
 
-    tool = None
+    tool = meta.tools.get(tool_name) if tool_name else None
     if tool_name:
-        for candidate in await mcp_repo.find_tools_by_server(session, server.id):
-            if candidate.tool_name == tool_name:
-                tool = candidate
-                break
         if tool is None or not tool.is_active:
-            return deny(R_TOOL_NOT_FOUND, server_id=server.id)
-        if (tool.review_status or "approved") != "approved":
-            return deny(R_TOOL_NOT_APPROVED, server_id=server.id, tool_key=tool.tool_key)
+            return deny(R_TOOL_NOT_FOUND, server_id=meta.id)
+        if tool.review_status != "approved":
+            return deny(R_TOOL_NOT_APPROVED, server_id=meta.id, tool_key=tool.tool_key)
 
     tool_key = tool.tool_key if tool is not None else None
     if tool is not None:
@@ -193,31 +304,33 @@ async def _decide(
     # 没有数据主体：机器自身（P2 v1 没有服务账号自有授权的模型，一律拒）或匿名人类
     if subject_id is None:
         reason = R_MACHINE_SELF if actor_kind == ACTOR_SERVICE else R_NO_GRANT
-        return deny(reason, server_id=server.id, tool_key=tool_key)
+        return deny(reason, server_id=meta.id, tool_key=tool_key)
 
     if subject_type != "user":
-        return deny(R_NO_GRANT, server_id=server.id, tool_key=tool_key)
+        return deny(R_NO_GRANT, server_id=meta.id, tool_key=tool_key)
 
-    authorized_servers, tool_limits = await _user_authorization(session, subject_id)
-    if server.id not in authorized_servers:
-        return deny(R_NO_GRANT, server_id=server.id, tool_key=tool_key)
-    limited = tool_limits.get(server.id)
+    authorized_servers, tool_limits = await _authorization_for(
+        session, subject_id, policy_version
+    )
+    if meta.id not in authorized_servers:
+        return deny(R_NO_GRANT, server_id=meta.id, tool_key=tool_key)
+    limited = tool_limits.get(meta.id)
     if limited is not None and tool_name is not None and tool_name not in limited:
-        return deny(R_NO_GRANT, server_id=server.id, tool_key=tool_key)
+        return deny(R_NO_GRANT, server_id=meta.id, tool_key=tool_key)
 
     if actor_kind == ACTOR_SERVICE:
-        if not server.allow_machine_delegation:
-            return deny(R_MACHINE_NOT_ALLOWED, server_id=server.id, tool_key=tool_key)
+        if not meta.allow_machine_delegation:
+            return deny(R_MACHINE_NOT_ALLOWED, server_id=meta.id, tool_key=tool_key)
         if actor_service_account_id is None:
-            return deny(R_MACHINE_SELF, server_id=server.id, tool_key=tool_key)
+            return deny(R_MACHINE_SELF, server_id=meta.id, tool_key=tool_key)
         if not await service_account_service.delegation_allows(
-            session, actor_service_account_id, subject_id, server.id, tool_name
+            session, actor_service_account_id, subject_id, meta.id, tool_name
         ):
             stale = await service_account_repo.find_any_delegation(
                 session,
                 actor_service_account_id,
                 subject_id,
-                server_id=server.id,
+                server_id=meta.id,
                 tool_name=tool_name,
             )
             if stale is None:
@@ -226,16 +339,16 @@ async def _decide(
                 reason = R_DELEGATION_REVOKED
             else:
                 reason = R_DELEGATION_EXPIRED
-            return deny(reason, server_id=server.id, tool_key=tool_key)
+            return deny(reason, server_id=meta.id, tool_key=tool_key)
 
-    reason = R_PUBLIC_SERVER if server.is_public else R_GRANTED
+    reason = R_PUBLIC_SERVER if meta.is_public else R_GRANTED
     return Decision(
         decision="allow",
         reason_code=reason,
         policy_version=policy_version,
         obligations={"requires_approval": False},
         decision_id=str(uuid.uuid4()),
-        server_id=server.id,
+        server_id=meta.id,
         tool_key=tool_key,
         tool_risk=tool_risk,
     )
@@ -269,6 +382,7 @@ async def authorize(
     if decision is not None:
         decision = Decision(**{**decision.__dict__, "cached": True})
     else:
+        meta = await _meta_for(session, server_name, policy_version)
         decision = await _decide(
             session,
             subject_type=subject_type,
@@ -278,6 +392,7 @@ async def authorize(
             server_name=server_name,
             tool_name=tool_name,
             policy_version=policy_version,
+            meta=meta,
         )
         _cache_put(cache_key, decision)
     decision.latency_ms = int((time.perf_counter() - started) * 1000)

@@ -238,3 +238,135 @@ async def test_authorize_caches_within_policy_version(monkeypatch):
         log=False,
     )
     assert third.cached is False
+# ─── P2-F8：两级缓存的失效语义 ────────────────────────────────────────────────
+
+
+def _counting_env(monkeypatch, *, server_calls: list, authz_calls: list, version: int):
+    """在 _env 基础上给两段重查询装计数器，policy_version 可切换。"""
+    tools = [
+        _tool(),
+        _tool(tool_name="arrival_search", tool_key="supply_cloud.arrival_search"),
+        _tool(tool_name="stock_search", tool_key="supply_cloud.stock_search"),
+    ]
+    _env(monkeypatch, authorized=(2,), tools=tools)
+
+    original_server = mcp_pdp.mcp_repo.find_server_by_name
+    original_authz = mcp_pdp._user_authorization
+
+    async def counting_server(session, name):
+        server_calls.append(name)
+        return await original_server(session, name)
+
+    async def counting_authz(session, user_id):
+        authz_calls.append(user_id)
+        return await original_authz(session, user_id)
+
+    async def policy_version(session):
+        return version
+
+    monkeypatch.setattr(mcp_pdp.mcp_repo, "find_server_by_name", counting_server)
+    monkeypatch.setattr(mcp_pdp, "_user_authorization", counting_authz)
+    monkeypatch.setattr(mcp_pdp.mcp_authz_repo, "current_policy_version", policy_version)
+
+
+async def _authorize_once(**kw):
+    params = dict(
+        subject_type="user",
+        subject_id=1,
+        actor_kind="human",
+        server_name="supply_cloud",
+        tool_name="supplier_search",
+    )
+    params.update(kw)
+    return await mcp_pdp.authorize(None, log=False, **params)
+
+
+@pytest.mark.asyncio
+async def test_meta_and_authz_cached_within_same_policy_version(monkeypatch):
+    server_calls: list = []
+    authz_calls: list = []
+    _counting_env(monkeypatch, server_calls=server_calls, authz_calls=authz_calls, version=11)
+
+    # 不同工具 → 决策缓存必然 miss，但元数据与授权集应当复用
+    for tool in ("supplier_search", "arrival_search", "stock_search"):
+        decision = await _authorize_once(tool_name=tool)
+        assert decision.decision == "allow"
+
+    assert len(server_calls) == 1, server_calls
+    assert len(authz_calls) == 1, authz_calls
+
+
+@pytest.mark.asyncio
+async def test_policy_version_change_invalidates_both_caches(monkeypatch):
+    server_calls: list = []
+    authz_calls: list = []
+    _counting_env(monkeypatch, server_calls=server_calls, authz_calls=authz_calls, version=11)
+    await _authorize_once()
+    assert (len(server_calls), len(authz_calls)) == (1, 1)
+
+    # 撤销授权会 bump policy_version：下一次调用必须重新算
+    monkeypatch.setattr(
+        mcp_pdp.mcp_authz_repo,
+        "current_policy_version",
+        lambda session: _const(12),
+    )
+    await _authorize_once()
+    assert (len(server_calls), len(authz_calls)) == (2, 2)
+
+
+async def _const(value):
+    return value
+
+
+@pytest.mark.asyncio
+async def test_ttl_expiry_forces_refetch(monkeypatch):
+    """版本没变时，TTL 是唯一的兜底失效手段（推进时钟而不是等真实时间）。"""
+    import itertools
+
+    server_calls: list = []
+    authz_calls: list = []
+    _counting_env(monkeypatch, server_calls=server_calls, authz_calls=authz_calls, version=11)
+
+    ticks = itertools.count(start=0, step=mcp_pdp.CACHE_TTL_SECONDS + 1)
+    monkeypatch.setattr(mcp_pdp.time, "monotonic", lambda: next(ticks))
+
+    await _authorize_once()
+    await _authorize_once()
+    assert len(server_calls) == 2
+    assert len(authz_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_clear_cache_drops_every_layer(monkeypatch):
+    server_calls: list = []
+    authz_calls: list = []
+    _counting_env(monkeypatch, server_calls=server_calls, authz_calls=authz_calls, version=11)
+
+    await _authorize_once()
+    assert (len(server_calls), len(authz_calls)) == (1, 1)
+
+    mcp_pdp.clear_cache()
+    await _authorize_once()
+    assert (len(server_calls), len(authz_calls)) == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_offline_server_is_cached_as_meta(monkeypatch):
+    """下线 server 的「不存在」也要缓存，否则每次调用都白查一遍元数据。"""
+    calls: list = []
+
+    async def find_server(session, name):
+        calls.append(name)
+        return None
+
+    async def policy_version(session):
+        return 11
+
+    monkeypatch.setattr(mcp_pdp.mcp_repo, "find_server_by_name", find_server)
+    monkeypatch.setattr(mcp_pdp.mcp_authz_repo, "current_policy_version", policy_version)
+    mcp_pdp.clear_cache()
+
+    for _ in range(3):
+        decision = await _authorize_once(server_name="ghost_server")
+        assert decision.reason_code == mcp_pdp.R_SERVER_OFFLINE
+    assert len(calls) == 1
