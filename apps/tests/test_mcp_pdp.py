@@ -79,6 +79,8 @@ def _env(
     )
     monkeypatch.setattr(mcp_pdp.service_account_repo, "find_any_delegation", any_delegation)
     monkeypatch.setattr(mcp_pdp.mcp_authz_repo, "current_policy_version", policy_version)
+    # 单测不碰 Redis：L2 的语义由专门的用例用 FakeRedis 覆盖
+    monkeypatch.setattr(mcp_pdp, "L2_ENABLED", False)
     mcp_pdp.clear_cache()
 
 
@@ -364,9 +366,95 @@ async def test_offline_server_is_cached_as_meta(monkeypatch):
 
     monkeypatch.setattr(mcp_pdp.mcp_repo, "find_server_by_name", find_server)
     monkeypatch.setattr(mcp_pdp.mcp_authz_repo, "current_policy_version", policy_version)
+    monkeypatch.setattr(mcp_pdp, "L2_ENABLED", False)
     mcp_pdp.clear_cache()
 
     for _ in range(3):
         decision = await _authorize_once(server_name="ghost_server")
         assert decision.reason_code == mcp_pdp.R_SERVER_OFFLINE
     assert len(calls) == 1
+
+
+# ─── Redis L2：进程重启 / 长空闲后仍然便宜 ───────────────────────────────────
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.store: dict[str, str] = {}
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.store[key] = value
+        return True
+
+
+async def _const_version(value):
+    async def policy_version(session):
+        return value
+
+    return policy_version
+
+
+@pytest.mark.asyncio
+async def test_l2_hit_skips_database(monkeypatch):
+    server_calls: list = []
+    authz_calls: list = []
+    _counting_env(monkeypatch, server_calls=server_calls, authz_calls=authz_calls, version=11)
+    fake = _FakeRedis()
+    monkeypatch.setattr(mcp_pdp, "L2_ENABLED", True)
+    monkeypatch.setattr(mcp_pdp, "get_redis", lambda: fake)
+
+    await _authorize_once()
+    assert (len(server_calls), len(authz_calls)) == (1, 1)
+    assert len(fake.store) == 2  # meta + authz 各写一条
+
+    # 模拟进程重启：L1 清空，L2 还在
+    mcp_pdp.clear_cache()
+    await _authorize_once()
+    assert (len(server_calls), len(authz_calls)) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_l2_keys_carry_policy_version(monkeypatch):
+    server_calls: list = []
+    authz_calls: list = []
+    _counting_env(monkeypatch, server_calls=server_calls, authz_calls=authz_calls, version=11)
+    fake = _FakeRedis()
+    monkeypatch.setattr(mcp_pdp, "L2_ENABLED", True)
+    monkeypatch.setattr(mcp_pdp, "get_redis", lambda: fake)
+
+    await _authorize_once()
+    assert fake.store and all(key.endswith(":11") for key in fake.store)
+
+    mcp_pdp.clear_cache()
+    monkeypatch.setattr(
+        mcp_pdp.mcp_authz_repo,
+        "current_policy_version",
+        await _const_version(12),
+    )
+    await _authorize_once()
+    assert (len(server_calls), len(authz_calls)) == (2, 2)
+    assert any(key.endswith(":12") for key in fake.store)
+
+
+@pytest.mark.asyncio
+async def test_l2_failure_degrades_to_database(monkeypatch):
+    server_calls: list = []
+    authz_calls: list = []
+    _counting_env(monkeypatch, server_calls=server_calls, authz_calls=authz_calls, version=11)
+
+    class _BrokenRedis:
+        async def get(self, key):
+            raise RuntimeError("redis down")
+
+        async def set(self, key, value, ex=None):
+            raise RuntimeError("redis down")
+
+    monkeypatch.setattr(mcp_pdp, "L2_ENABLED", True)
+    monkeypatch.setattr(mcp_pdp, "get_redis", lambda: _BrokenRedis())
+
+    decision = await _authorize_once()
+    assert decision.decision == "allow"
+    assert (len(server_calls), len(authz_calls)) == (1, 1)

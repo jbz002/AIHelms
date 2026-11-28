@@ -17,12 +17,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.redis_client import get_redis
 from models.db import AuthzDecisionLog
 from repositories import mcp_authz_repo, mcp_repo, service_account_repo
 from services import mcp_authz_service, service_account_service
@@ -106,6 +108,14 @@ def _cache_put(key: tuple, decision: Decision) -> None:
 _META_CACHE: dict[tuple[str, int], tuple] = {}
 _AUTHZ_CACHE: dict[tuple[int, int], tuple] = {}
 
+# Redis 是 L2：进程重启或长时间没调用时，进程内缓存是空的，冷启动仍要 14ms。
+# L2 的键同样带 policy_version，任何授权/元数据变更 bump 版本即自然失效；
+# 600s TTL 只负责回收。Redis 不可用时静默降级到 DB（缓存故障不影响判定）。
+_L2_PREFIX = "aihelms:pdp:"
+_L2_TTL_SECONDS = 600
+# 单测里关掉，避免依赖本机是否恰好跑着 Redis（生产保持开启）
+L2_ENABLED = True
+
 _MISSING = object()
 
 
@@ -171,6 +181,92 @@ _OFFLINE_META = ServerMeta(
 )
 
 
+def _l2_key(kind: str, ident: str, policy_version: int | None) -> str:
+    return f"{_L2_PREFIX}{kind}:{ident}:{policy_version or 0}"
+
+
+async def _l2_get(key: str):
+    if not L2_ENABLED:
+        return None
+    try:
+        raw = await get_redis().get(key)
+    except Exception as exc:  # noqa: BLE001 —— 缓存故障不能影响判定
+        logger.debug("[pdp] Redis 读取失败（%s），按未命中处理", type(exc).__name__)
+        return None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _l2_put(key: str, value: dict) -> None:
+    if not L2_ENABLED:
+        return
+    try:
+        await get_redis().set(
+            key, json.dumps(value, ensure_ascii=False), ex=_L2_TTL_SECONDS
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[pdp] Redis 写入失败（%s）", type(exc).__name__)
+
+
+def _meta_to_dict(meta: ServerMeta) -> dict:
+    return {
+        "id": meta.id,
+        "server_name": meta.server_name,
+        "online": meta.online,
+        "is_public": meta.is_public,
+        "allow_machine_delegation": meta.allow_machine_delegation,
+        "tools": {
+            name: {
+                "tool_key": tool.tool_key,
+                "is_active": tool.is_active,
+                "review_status": tool.review_status,
+                "risk_level": tool.risk_level,
+            }
+            for name, tool in meta.tools.items()
+        },
+    }
+
+
+def _meta_from_dict(data: dict) -> ServerMeta:
+    return ServerMeta(
+        id=int(data.get("id") or 0),
+        server_name=str(data.get("server_name") or ""),
+        online=bool(data.get("online")),
+        is_public=bool(data.get("is_public")),
+        allow_machine_delegation=bool(data.get("allow_machine_delegation")),
+        tools={
+            str(name): ToolMeta(
+                tool_name=str(name),
+                tool_key=item.get("tool_key"),
+                is_active=bool(item.get("is_active")),
+                review_status=str(item.get("review_status") or "approved"),
+                risk_level=str(item.get("risk_level") or "read"),
+            )
+            for name, item in (data.get("tools") or {}).items()
+        },
+    )
+
+
+def _authz_to_dict(value: tuple[set[int], dict[int, set[str]]]) -> dict:
+    servers, limits = value
+    return {
+        "servers": sorted(int(item) for item in servers),
+        "limits": {str(k): sorted(v) for k, v in limits.items()},
+    }
+
+
+def _authz_from_dict(data: dict) -> tuple[set[int], dict[int, set[str]]]:
+    servers = {int(item) for item in (data.get("servers") or [])}
+    limits = {
+        int(k): set(v) for k, v in (data.get("limits") or {}).items()
+    }
+    return servers, limits
+
+
 async def _load_meta(session: AsyncSession, server_name: str) -> ServerMeta | None:
     server = await mcp_repo.find_server_by_name(session, server_name)
     if server is None:
@@ -206,9 +302,16 @@ async def _meta_for(
     hit = _ttl_get(_META_CACHE, key)
     if hit is not _MISSING:
         return hit
+    l2_key = _l2_key("meta", server_name, policy_version)
+    payload = await _l2_get(l2_key)
+    if payload is not None:
+        meta = _meta_from_dict(payload)
+        _ttl_put(_META_CACHE, key, meta)
+        return meta
     meta = await _load_meta(session, server_name)
     cached = _OFFLINE_META if meta is None else meta
     _ttl_put(_META_CACHE, key, cached)
+    await _l2_put(l2_key, _meta_to_dict(cached))
     return cached
 
 
@@ -219,8 +322,15 @@ async def _authorization_for(
     hit = _ttl_get(_AUTHZ_CACHE, key)
     if hit is not _MISSING:
         return hit
+    l2_key = _l2_key("authz", str(user_id), policy_version)
+    payload = await _l2_get(l2_key)
+    if payload is not None:
+        value = _authz_from_dict(payload)
+        _ttl_put(_AUTHZ_CACHE, key, value)
+        return value
     value = await _user_authorization(session, user_id)
     _ttl_put(_AUTHZ_CACHE, key, value)
+    await _l2_put(l2_key, _authz_to_dict(value))
     return value
 
 
