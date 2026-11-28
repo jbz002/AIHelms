@@ -215,3 +215,80 @@ async def test_grant_delegation_rejects_past_expiry(monkeypatch):
             target_id=2,
             expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
         )
+
+
+# ─── P2-F8：失效委托的「最近一次为什么不行」─────────────────────────────────
+
+
+class _FakeResult:
+    def __init__(self, items):
+        self._items = items
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self._items
+
+
+class _FakeSession:
+    def __init__(self, grants):
+        self._grants = grants
+
+    async def execute(self, stmt):
+        return _FakeResult(self._grants)
+
+
+@pytest.mark.asyncio
+async def test_find_any_delegation_prefers_unrevoked_over_older_revoked():
+    """同一范围有「已撤销」和「已过期」两条历史时，原因码应当说过期。"""
+    from datetime import datetime, timedelta, timezone
+
+    from repositories import service_account_repo as repo
+
+    revoked = SimpleNamespace(
+        id=5,
+        target_type="server",
+        target_id=2,
+        revoked_at=datetime.now(timezone.utc),
+        expires_at=None,
+    )
+    expired = SimpleNamespace(
+        id=6,
+        target_type="server",
+        target_id=2,
+        revoked_at=None,
+        expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+    )
+
+    found = await repo.find_any_delegation(
+        _FakeSession([revoked, expired]), 1, 2, server_id=2, tool_name="supplier_search"
+    )
+    assert found is expired
+
+
+@pytest.mark.asyncio
+async def test_find_any_delegation_falls_back_to_latest_revoked():
+    from datetime import datetime, timezone
+
+    from repositories import service_account_repo as repo
+
+    older = SimpleNamespace(
+        id=3,
+        target_type="server",
+        target_id=2,
+        revoked_at=datetime.now(timezone.utc),
+        expires_at=None,
+    )
+    newer = SimpleNamespace(
+        id=9,
+        target_type="server",
+        target_id=2,
+        revoked_at=datetime.now(timezone.utc),
+        expires_at=None,
+    )
+
+    found = await repo.find_any_delegation(
+        _FakeSession([older, newer]), 1, 2, server_id=2, tool_name=None
+    )
+    assert found is newer

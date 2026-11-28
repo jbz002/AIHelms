@@ -151,12 +151,20 @@ async def find_any_delegation(
     from repositories import mcp_authz_repo
 
     result = await session.execute(
-        select(DelegationGrant).where(
+        select(DelegationGrant)
+        .where(
             DelegationGrant.service_account_id == service_account_id,
             DelegationGrant.user_id == user_id,
         )
+        .order_by(DelegationGrant.id.desc())
     )
-    for grant in result.scalars().all():
+    # 同一 (账号, 用户, 范围) 可能留下多条历史行（撤销后重建）。原因码要说的是
+    # 「最近一次为什么不行」：未撤销的（= 只是过期）优先，其次才是最新那条已撤销的。
+    # 不排序会按物理顺序返回，可能拿到很久以前那条 revoked，把「过期」误报成「已撤销」。
+    grants = sorted(
+        result.scalars().all(), key=lambda g: (g.revoked_at is not None, -g.id)
+    )
+    for grant in grants:
         if grant.target_type == "server" and grant.target_id == server_id:
             return grant
         if grant.target_type != "toolset":
