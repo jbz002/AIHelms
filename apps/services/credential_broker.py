@@ -333,8 +333,12 @@ async def exchange(
     target: str,
     actor_kind: str = "human",
     log: bool = True,
+    trace_id: str | None = None,
 ) -> CredentialResult:
-    """取该主体对目标平台的委托票（缓存优先，失败收敛成稳定码）。"""
+    """取该主体对目标平台的委托票（缓存优先，失败收敛成稳定码）。
+
+    ``trace_id`` 只进审计（P2-F7 用它把换票与决策串成一条链路），不参与换票本身。
+    """
     started = time.monotonic()
     result = await _exchange_inner(
         subject_type=subject_type,
@@ -351,6 +355,7 @@ async def exchange(
             target=target,
             result=result,
             latency_ms=int((time.monotonic() - started) * 1000),
+            trace_id=trace_id,
         )
     return result
 
@@ -446,6 +451,7 @@ async def _audit(
     target: str,
     result: CredentialResult,
     latency_ms: int,
+    trace_id: str | None = None,
 ) -> None:
     """落审计：**不记票**。写失败不影响换票结果（审计可用性次优先）。"""
     try:
@@ -461,6 +467,7 @@ async def _audit(
                 cached=result.cached,
                 expires_in=result.expires_in,
                 latency_ms=latency_ms,
+                trace_id=(trace_id or None),
             )
         )
         await session.commit()

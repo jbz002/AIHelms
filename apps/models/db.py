@@ -2034,6 +2034,8 @@ class CredentialExchangeLog(Base):
     cached: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     expires_in: Mapped[int | None] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # P2-F7：与 authz_decision_logs 同一个 trace id，供审计视图串链路
+    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

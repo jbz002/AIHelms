@@ -34,6 +34,8 @@ class ExchangeRequest(BaseModel):
     subject: Subject
     target: str = Field(..., min_length=1, max_length=64)
     actor: Actor = Field(default_factory=Actor)
+    # 只进审计：把换票与同一次调用的决策（authz_decision_logs）串到一条 trace 上
+    trace_id: str | None = Field(None, max_length=64)
 
 
 class InvalidateRequest(BaseModel):
@@ -86,6 +88,7 @@ async def exchange(
         subject_id=subject_id,
         target=req.target,
         actor_kind=req.actor.kind,
+        trace_id=req.trace_id,
     )
     return {"code": 200, "data": result.to_dict()}
 

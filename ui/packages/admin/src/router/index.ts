@@ -99,6 +99,12 @@ const router = createRouter({
           meta: { permission: 'mcp:read' },
         },
         {
+          path: 'mcp/audit',
+          name: 'McpAudit',
+          component: () => import('../views/mcp/McpAudit.vue'),
+          meta: { permission: 'mcp:read' },
+        },
+        {
           path: 'skills',
           name: 'SkillManage',
           component: () => import('../views/skills/SkillManage.vue'),
