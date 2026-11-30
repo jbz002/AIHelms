@@ -306,7 +306,10 @@ async def test_disabled_user_rejected():
     async with _session() as session:
         with pytest.raises(UnauthorizedError):
             await integration_service.get_integration_identity_data(
-                session, UID, ip="test-ip-integration"
+                session,
+                provider="aihub",
+                external_id=UID,
+                ip="test-ip-integration",
             )
 
 
@@ -316,7 +319,10 @@ async def test_identity_returns_key_groups_and_audits(_stub_provision, monkeypat
     await _seed_user(UID)
     async with _session() as session:
         data = await integration_service.get_integration_identity_data(
-            session, UID, ip="test-ip-integration"
+            session,
+            provider="aihub",
+            external_id=UID,
+            ip="test-ip-integration",
         )
         assert set(data.keys()) == {"personal", "department", "project"}
         assert all(isinstance(v, list) for v in data.values())
@@ -334,4 +340,6 @@ async def test_identity_returns_key_groups_and_audits(_stub_provision, monkeypat
     assert log.identity_type == "integration"
     assert log.action == "集成拉取用户 AI 身份"
     assert log.detail["aihub_user_id"] == UID
+    assert log.detail["provider"] == "aihub"
+    assert log.detail["external_id"] == UID
     assert "litellm_key_id" not in str(log.detail)

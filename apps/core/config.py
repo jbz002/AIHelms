@@ -79,9 +79,24 @@ class Settings(BaseSettings):
     oidc_timeout_seconds: float = 10.0
     oidc_state_ttl_seconds: int = 600  # 授权 state + PKCE verifier 存活时间
 
+    # 集成信任方（不走 AI Hub 的外部平台）：对方用户登录后由其服务端签发短时
+    # 用户 JWT，AIHelms 用对方 JWKS 本地验签，按 (provider, sub) 映射本地用户，
+    # 经 /integration/identity 返回该用户 AI 身份。issuer + jwks_url 都配置才启用。
+    integration_trust_provider: str = "partner"  # 外部身份表里的 provider 标识
+    integration_trust_issuer: str = ""
+    integration_trust_audience: str = "aihelms"
+    integration_trust_jwks_url: str = ""
+    integration_trust_email_claim: str = "email"
+    # 令牌最长有效期：超过即拒，避免长期令牌让「本地验签代替自省」失去吊销能力
+    integration_trust_max_ttl_seconds: int = 300
+
     @property
     def oidc_enabled(self) -> bool:
         return bool(self.oidc_issuer and self.oidc_client_id)
+
+    @property
+    def integration_trust_enabled(self) -> bool:
+        return bool(self.integration_trust_issuer and self.integration_trust_jwks_url)
 
     # P2-F4 Token Broker：把「钉钉身份 → 全域委托票」的换票从 ai-assistant 收归到这里。
     # 凭据提供方是抽象接口（CredentialProvider），首个实现 quanyu。

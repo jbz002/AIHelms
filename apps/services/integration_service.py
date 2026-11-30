@@ -14,11 +14,17 @@ from core.database import async_session
 from exceptions import UnauthorizedError
 from models.db import AdminAuditLog, User
 from repositories import user_repo
-from services import ai_key_service, litellm_client, user_service
+from services import (
+    ai_key_service,
+    litellm_client,
+    trust_identity_service,
+    user_service,
+)
 
 logger = logging.getLogger(__name__)
 
 INTEGRATION_AUDIT_TYPE = "integration"
+AIHUB_PROVIDER = "aihub"
 
 
 async def _upsert_integration_user(session: AsyncSession, aihub_user_id: str) -> User:
@@ -51,16 +57,30 @@ async def get_user_by_aihub_id(session: AsyncSession, aihub_user_id: str) -> Use
 
 
 async def get_integration_identity_data(
-    session: AsyncSession, aihub_user_id: str, ip: str
+    session: AsyncSession,
+    *,
+    provider: str,
+    external_id: str,
+    ip: str,
+    claims: dict | None = None,
 ) -> dict:
-    """按 aihub_user_id 返回用户全量 AI 身份（复用 web 端 get_my_keys），并异步落审计。
+    """按外部身份返回用户全量 AI 身份（复用 web 端 get_my_keys），并异步落审计。
 
-    凭证自省已在 core/aihub_verify 完成，此处只负责用户定位与建档。
+    凭证验证已完成：AI Hub 走自省，信任方走本地 JWKS 验签。
     """
-    user = await get_user_by_aihub_id(session, aihub_user_id)
+    if provider == AIHUB_PROVIDER:
+        user = await get_user_by_aihub_id(session, external_id)
+    else:
+        if claims is None:
+            raise UnauthorizedError("缺少信任方凭证声明")
+        user = await trust_identity_service.resolve_user(session, claims)
+        # 可能新建用户/建档，必须显式落库（get_db 不自动 commit）
+        await session.commit()
     if not user.is_active:
         logger.warning(
-            "integration identity rejected: user disabled: %s", aihub_user_id
+            "integration identity rejected: user disabled: provider=%s id=%s",
+            provider,
+            external_id,
         )
         raise UnauthorizedError("用户已禁用")
 
@@ -70,7 +90,8 @@ async def get_integration_identity_data(
         record_identity_pull_audit(
             user_id=user.id,
             username=user.username,
-            aihub_user_id=aihub_user_id,
+            provider=provider,
+            external_id=external_id,
             ip=ip,
             key_count=key_count,
         )
@@ -79,9 +100,23 @@ async def get_integration_identity_data(
 
 
 async def record_identity_pull_audit(
-    *, user_id: int, username: str, aihub_user_id: str, ip: str, key_count: int
+    *,
+    user_id: int,
+    username: str,
+    provider: str,
+    external_id: str,
+    ip: str,
+    key_count: int,
 ) -> None:
     """敏感 key 外流事件写入管理员审计日志（不记 key 明文）。失败仅告警不影响业务。"""
+    detail = {
+        "provider": provider,
+        "external_id": external_id,
+        "key_count": key_count,
+    }
+    if provider == AIHUB_PROVIDER:
+        # 兼容历史审计口径
+        detail["aihub_user_id"] = external_id
     for attempt in range(2):
         try:
             async with async_session() as session:
@@ -95,7 +130,7 @@ async def record_identity_pull_audit(
                         action="集成拉取用户 AI 身份",
                         status_code=200,
                         ip=ip,
-                        detail={"aihub_user_id": aihub_user_id, "key_count": key_count},
+                        detail=detail,
                     )
                 )
                 await session.commit()

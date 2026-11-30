@@ -10,33 +10,28 @@ import base64
 import hashlib
 import json
 import logging
-import re
 import secrets
 import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
 import httpx
-from jose import jwk, jwt
-from jose.exceptions import JWTError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core import token_verify
 from core.config import settings
 from core.redis_client import get_redis
 from exceptions import UnauthorizedError
 from models.db import User
-from repositories import user_external_identity_repo, user_repo
-from services import auth_service
+from services import auth_service, external_identity_service
 
 logger = logging.getLogger(__name__)
 
 PROVIDER = "oidc"
 _STATE_PREFIX = "aihelms:oidc:state:"
 _DISCOVERY_TTL_SECONDS = 3600
-_JWKS_TTL_SECONDS = 3600
 
 _discovery_cache: tuple[float, "OidcDiscovery"] | None = None
-_jwks_cache: tuple[float, dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -50,9 +45,9 @@ class OidcDiscovery:
 
 def reset_caches() -> None:
     """清空 discovery/JWKS 缓存（配置变更或测试用）。"""
-    global _discovery_cache, _jwks_cache
+    global _discovery_cache
     _discovery_cache = None
-    _jwks_cache = None
+    token_verify.reset_caches()
 
 
 def _discovery_url() -> str:
@@ -108,21 +103,6 @@ async def load_discovery() -> OidcDiscovery:
     )
     _discovery_cache = (now, discovery)
     return discovery
-
-
-async def _load_jwks() -> dict:
-    global _jwks_cache
-    now = time.monotonic()
-    if _jwks_cache and now - _jwks_cache[0] < _JWKS_TTL_SECONDS:
-        return _jwks_cache[1]
-    discovery = await load_discovery()
-    try:
-        raw = await _get_json(discovery.jwks_uri)
-    except (httpx.HTTPError, ValueError):
-        logger.warning("oidc jwks unreachable", exc_info=True)
-        raise UnauthorizedError("身份源不可用")
-    _jwks_cache = (now, raw)
-    return raw
 
 
 def build_code_challenge(verifier: str) -> str:
@@ -194,38 +174,15 @@ async def _exchange_code(code: str, verifier: str, redirect_uri: str) -> dict:
     return body
 
 
-def _select_jwk(jwks: dict, kid: str | None) -> dict:
-    keys = jwks.get("keys") or []
-    if kid:
-        for key in keys:
-            if key.get("kid") == kid:
-                return key
-    if len(keys) == 1:
-        return keys[0]
-    raise UnauthorizedError("身份源签名密钥不匹配")
-
-
 async def verify_id_token(id_token: str, expected_nonce: str) -> dict:
     discovery = await load_discovery()
-    try:
-        header = jwt.get_unverified_header(id_token)
-        algorithm = header.get("alg") or "RS256"
-        if algorithm.upper().startswith("HS"):
-            raise UnauthorizedError("身份源签名算法不受支持")
-        key = jwk.construct(
-            _select_jwk(await _load_jwks(), header.get("kid")), algorithm
-        )
-        claims = jwt.decode(
-            id_token,
-            key,
-            algorithms=[algorithm],
-            audience=settings.oidc_client_id,
-            issuer=discovery.issuer,
-            options={"verify_at_hash": False},
-        )
-    except JWTError:
-        logger.warning("oidc id token verify failed", exc_info=True)
-        raise UnauthorizedError("身份令牌校验失败")
+    claims = await token_verify.verify_jwt(
+        id_token,
+        issuer=discovery.issuer,
+        audience=settings.oidc_client_id,
+        jwks_url=discovery.jwks_uri,
+        timeout=settings.oidc_timeout_seconds,
+    )
     if claims.get("nonce") != expected_nonce:
         raise UnauthorizedError("身份令牌校验失败")
     return claims
@@ -268,61 +225,6 @@ def is_admin_from_claims(claims: dict) -> bool:
     return bool(admin_roles & set(roles_from_claims(claims)))
 
 
-def _safe_local_id(external_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", external_id)
-
-
-async def _unique_username(session: AsyncSession, base: str, external_id: str) -> str:
-    candidate = (base or f"oidc_{_safe_local_id(external_id)[:16]}")[:64]
-    if await user_repo.find_user_by_username(session, candidate) is None:
-        return candidate
-    suffix = _safe_local_id(external_id)[:8]
-    return f"{candidate[: 64 - len(suffix) - 1]}_{suffix}"
-
-
-async def resolve_user(session: AsyncSession, claims: dict) -> User:
-    external_id = claim_str(claims, "sub")
-    if not external_id:
-        raise UnauthorizedError("身份源未返回用户标识")
-    email = claim_str(claims, settings.oidc_email_claim)
-    display_name = claim_str(claims, settings.oidc_name_claim)
-    username = claim_str(claims, settings.oidc_username_claim)
-
-    identity = await user_external_identity_repo.find_by_provider_external(
-        session, PROVIDER, external_id
-    )
-    if identity is not None:
-        user = await user_repo.find_user_by_id(session, identity.user_id)
-        if user is not None:
-            if display_name:
-                user.display_name = display_name
-            if email and not identity.email:
-                identity.email = email
-            await session.flush()
-            return user
-
-    # 首次登录：优先复用同 email 的本地账号（同一人在 AI Hub 与 OIDC 各有一套身份时合并）
-    user = await user_repo.find_user_by_email(session, email) if email else None
-    if user is None:
-        user = User(
-            username=await _unique_username(session, username, external_id),
-            email=email or f"oidc_{_safe_local_id(external_id)[:32]}@oidc.local",
-            hashed_password="!",
-            display_name=display_name,
-            is_active=True,
-        )
-        session.add(user)
-        await session.flush()
-    await user_external_identity_repo.create(
-        session,
-        user_id=user.id,
-        provider=PROVIDER,
-        external_id=external_id,
-        email=email,
-    )
-    return user
-
-
 async def login_with_code(
     session: AsyncSession, code: str, state: str
 ) -> tuple[str, User]:
@@ -336,7 +238,18 @@ async def login_with_code(
     if not claim_str(claims, settings.oidc_email_claim):
         claims.update(await _fetch_userinfo(token_body.get("access_token", "")))
 
-    user = await resolve_user(session, claims)
+    external_id = claim_str(claims, "sub")
+    if not external_id:
+        raise UnauthorizedError("身份源未返回用户标识")
+    user, _created = await external_identity_service.resolve_user(
+        session,
+        provider=PROVIDER,
+        external_id=external_id,
+        email=claim_str(claims, settings.oidc_email_claim),
+        display_name=claim_str(claims, settings.oidc_name_claim),
+        username=claim_str(claims, settings.oidc_username_claim),
+        local_email_domain="oidc.local",
+    )
     if not user.is_active:
         logger.warning("oidc login rejected: user disabled: %s", user.id)
         raise UnauthorizedError("用户已禁用")
@@ -346,7 +259,7 @@ async def login_with_code(
         is_admin=is_admin_from_claims(claims),
         extra_claims={
             "auth_provider": PROVIDER,
-            "external_id": claim_str(claims, "sub"),
+            "external_id": external_id,
             "roles": roles_from_claims(claims),
         },
     )

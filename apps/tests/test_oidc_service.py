@@ -148,7 +148,9 @@ async def test_build_authorize_url_contains_pkce_state_and_nonce(monkeypatch):
 async def test_verify_id_token_accepts_valid_token(monkeypatch, rsa_keys):
     jwk_dict, private_pem = rsa_keys
     monkeypatch.setattr(oidc_service, "load_discovery", _async_return(_discovery()))
-    monkeypatch.setattr(oidc_service, "_load_jwks", _async_return({"keys": [jwk_dict]}))
+    monkeypatch.setattr(
+        oidc_service.token_verify, "load_jwks", _async_return({"keys": [jwk_dict]})
+    )
 
     claims = await oidc_service.verify_id_token(_sign_id_token(private_pem), "nonce-1")
 
@@ -158,7 +160,9 @@ async def test_verify_id_token_accepts_valid_token(monkeypatch, rsa_keys):
 async def test_verify_id_token_rejects_nonce_mismatch(monkeypatch, rsa_keys):
     jwk_dict, private_pem = rsa_keys
     monkeypatch.setattr(oidc_service, "load_discovery", _async_return(_discovery()))
-    monkeypatch.setattr(oidc_service, "_load_jwks", _async_return({"keys": [jwk_dict]}))
+    monkeypatch.setattr(
+        oidc_service.token_verify, "load_jwks", _async_return({"keys": [jwk_dict]})
+    )
 
     with pytest.raises(UnauthorizedError):
         await oidc_service.verify_id_token(_sign_id_token(private_pem), "other")
@@ -167,7 +171,9 @@ async def test_verify_id_token_rejects_nonce_mismatch(monkeypatch, rsa_keys):
 async def test_verify_id_token_rejects_wrong_audience(monkeypatch, rsa_keys):
     jwk_dict, private_pem = rsa_keys
     monkeypatch.setattr(oidc_service, "load_discovery", _async_return(_discovery()))
-    monkeypatch.setattr(oidc_service, "_load_jwks", _async_return({"keys": [jwk_dict]}))
+    monkeypatch.setattr(
+        oidc_service.token_verify, "load_jwks", _async_return({"keys": [jwk_dict]})
+    )
 
     with pytest.raises(UnauthorizedError):
         await oidc_service.verify_id_token(
@@ -178,7 +184,9 @@ async def test_verify_id_token_rejects_wrong_audience(monkeypatch, rsa_keys):
 async def test_verify_id_token_rejects_expired(monkeypatch, rsa_keys):
     jwk_dict, private_pem = rsa_keys
     monkeypatch.setattr(oidc_service, "load_discovery", _async_return(_discovery()))
-    monkeypatch.setattr(oidc_service, "_load_jwks", _async_return({"keys": [jwk_dict]}))
+    monkeypatch.setattr(
+        oidc_service.token_verify, "load_jwks", _async_return({"keys": [jwk_dict]})
+    )
 
     with pytest.raises(UnauthorizedError):
         await oidc_service.verify_id_token(
@@ -213,7 +221,11 @@ async def test_login_with_code_maps_admin_and_external_identity(monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr(oidc_service, "resolve_user", _async_return(fake_user))
+    monkeypatch.setattr(
+        oidc_service.external_identity_service,
+        "resolve_user",
+        _async_return((fake_user, False)),
+    )
 
     async def fake_issue(session, user, *, is_admin, extra_claims):
         captured["is_admin"] = is_admin
@@ -246,9 +258,9 @@ async def test_login_with_code_rejects_disabled_user(monkeypatch):
         oidc_service, "verify_id_token", _async_return({"sub": "user-1"})
     )
     monkeypatch.setattr(
-        oidc_service,
+        oidc_service.external_identity_service,
         "resolve_user",
-        _async_return(SimpleNamespace(id=8, is_active=False)),
+        _async_return((SimpleNamespace(id=8, is_active=False), False)),
     )
 
     with pytest.raises(UnauthorizedError):
