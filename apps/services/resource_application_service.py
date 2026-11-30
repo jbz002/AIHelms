@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -193,7 +193,7 @@ async def approve_application(
         app.lock_version,
         status="approved",
         reviewed_by=reviewer_id,
-        reviewed_at=datetime.utcnow(),
+        reviewed_at=datetime.now(timezone.utc),
         review_notes=review_notes,
         approval_config=approval_config or {},
     )
@@ -223,7 +223,7 @@ async def reject_application(
         app.lock_version,
         status="rejected",
         reviewed_by=reviewer_id,
-        reviewed_at=datetime.utcnow(),
+        reviewed_at=datetime.now(timezone.utc),
         review_notes=review_notes,
         approval_config=app.approval_config or {},
     )

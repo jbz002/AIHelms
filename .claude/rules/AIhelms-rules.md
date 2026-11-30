@@ -43,6 +43,29 @@ AIHelms 是企业 AI 资源管理平台，以 LiteLLM 为底座，通过管理�
    - **运行时数据**（usage、spend、logs）→ LiteLLM 产生，平台定时拉取存入 DB 用于分析；实时查询直接调 LiteLLM API
    - **不使用 LiteLLM Callback** — 避免挂载自定义文件到 LiteLLM 容器，违反"不修改 LiteLLM"原则
 
+### 大批量同步例外：可直写 LiteLLM 数据库
+
+**默认必须走 LiteLLM API。** 模型发布、取消发布和部门范围调整统一使用批量 SQL，不按受影响 Key 数量切换路径；单 Key 编辑、首次部门初始化和单人审批仍走 LiteLLM API。
+
+开这个例外的原因：LiteLLM 的管理 API 只支持逐条更新，`/key/bulk_update` 不含 `models` 字段。上千条记录逐条发 HTTP 会超时，且中途断连会造成平台 DB 与 LiteLLM 不一致；直写同库单条 SQL 可与平台 DB 变更放在同一事务，反而更安全。
+
+适用条件（全部满足才可用）：
+
+1. 业务入口为模型发布、取消发布或部门范围调整，不按人数设阈值
+2. 平台 DB 与 LiteLLM 的变更在**同一事务**内提交
+3. 仅限 UPDATE 既有字段，不得 INSERT 新记录或改表结构
+4. 代码注释标明依赖的表名与字段类型，便于 LiteLLM 升级时复查
+
+已知可直写的表与字段：
+
+| 表 | 字段 | 类型 | 用途 |
+|----|------|------|------|
+| `public."LiteLLM_VerificationToken"` | `models` | `text[]` | Key 的模型白名单（批量增删用 `array_append` / `array_remove`） |
+
+**缓存影响**：直写库不会主动清除 LiteLLM Key 鉴权缓存。按运行环境的 `general_settings.user_api_key_cache_ttl` 和实际鉴权路径验收撤权生效窗口，不承诺固定 5 秒。
+
+**LiteLLM 升级时必须复查所有直写点**——表结构或字段类型变化会导致 SQL 静默失效或报错。新增直写点必须同步更新上表。
+
 ### 禁止事项
 
 - ❌ 禁止新功能只通过 LiteLLM API 存取数据而不建平台表

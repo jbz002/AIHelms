@@ -45,7 +45,7 @@ const emit = defineEmits<{
           class="rounded-lg bg-red-50 px-4 py-2 text-sm font-medium text-red-600 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
           @click="emit('confirm')"
         >
-          {{ confirmText || '确认' }}
+          {{ loading ? '处理中...' : (confirmText || '确认') }}
         </button>
       </div>
     </div>

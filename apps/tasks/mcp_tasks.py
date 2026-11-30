@@ -354,7 +354,7 @@ async def _health_check_all():
                 except LiteLLMError as e:
                     server.status = "unhealthy"
                     server.health_check_error = str(e)
-                server.last_health_check = datetime.utcnow()
+                server.last_health_check = datetime.now(timezone.utc)
             await session.commit()
             logger.info("health checked %d mcp servers", len(servers))
     except Exception as e:

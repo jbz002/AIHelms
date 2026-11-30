@@ -603,7 +603,9 @@ class McpServer(Base):
     requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(20), default="unknown")
     call_count: Mapped[int] = mapped_column(Integer, default=0)
-    last_health_check: Mapped[datetime | None] = mapped_column(nullable=True)
+    last_health_check: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     health_check_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     litellm_synced: Mapped[bool] = mapped_column(Boolean, default=False)
     litellm_sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -810,7 +812,7 @@ class LlmCallLog(Base):
     __table_args__ = {"schema": "aihelms"}
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    request_id: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    request_id: Mapped[str] = mapped_column(String(500), unique=True, nullable=False)
     user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     ai_key_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     deployment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

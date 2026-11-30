@@ -66,7 +66,12 @@ async def admin_get_llm_log(params: LogIdInput) -> str:
     """按 ID 查询 LLM 调用日志详情。"""
     async with async_session() as session:
         try:
-            data = await usage_log_service.get_llm_log(session, params.log_id)
+            content_visible = await usage_log_service.can_view_log_content(
+                session, {"identity_type": "api_key", "id": None}
+            )
+            data = await usage_log_service.get_llm_log(
+                session, params.log_id, content_visible
+            )
         except (NotFoundError, ConflictError, ValidationError) as e:
             return error_text(e)
     return json_dumps(data)
@@ -120,7 +125,12 @@ async def admin_get_mcp_log(params: LogIdInput) -> str:
     """按 ID 查询 MCP 调用日志详情。"""
     async with async_session() as session:
         try:
-            data = await usage_log_service.get_mcp_log(session, params.log_id)
+            content_visible = await usage_log_service.can_view_log_content(
+                session, {"identity_type": "api_key", "id": None}
+            )
+            data = await usage_log_service.get_mcp_log(
+                session, params.log_id, content_visible
+            )
         except (NotFoundError, ConflictError, ValidationError) as e:
             return error_text(e)
     return json_dumps(data)
