@@ -3,6 +3,16 @@ export interface TokenData {
   token_type: string
 }
 
+export interface LoginProvider {
+  enabled: boolean
+  display_name: string
+}
+
+export interface LoginProviders {
+  aihub: LoginProvider
+  oidc: LoginProvider
+}
+
 export interface CurrentUser {
   id: number
   username: string

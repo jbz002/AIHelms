@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { loginOAuth2, loginTicket, getMe } from '../api/auth'
+import { loginOAuth2, loginTicket, loginOidc, getMe, getOidcAuthorizeUrl } from '../api/auth'
 import type { CurrentUser } from '../types/auth'
 import { getLoginUrl } from '../utils/auth-redirect'
 
@@ -25,6 +25,19 @@ export function useAuth() {
   function redirectToAiHub(aiHubUrl: string, appCode: string, callbackPath: string): void {
     const redirectUri = encodeURIComponent(`${window.location.origin}${callbackPath}`)
     window.location.href = `${aiHubUrl.replace(/\/$/, '')}/api/v1/auth/authorize?redirect_uri=${redirectUri}&app_code=${appCode}`
+  }
+
+  async function loginWithOidc(code: string, state: string): Promise<void> {
+    const data = await loginOidc(code, state)
+    localStorage.setItem(TOKEN_KEY, data.access_token)
+    isAuthenticated.value = true
+    await fetchCurrentUser()
+  }
+
+  async function redirectToOidc(callbackPath: string): Promise<void> {
+    const redirectUri = `${window.location.origin}${callbackPath}`
+    const { authorize_url } = await getOidcAuthorizeUrl(redirectUri)
+    window.location.href = authorize_url
   }
 
   function logout(): void {
@@ -54,7 +67,9 @@ export function useAuth() {
     isAuthenticated,
     loginWithCode,
     loginWithTicket,
+    loginWithOidc,
     redirectToAiHub,
+    redirectToOidc,
     logout,
     fetchCurrentUser,
     getToken,

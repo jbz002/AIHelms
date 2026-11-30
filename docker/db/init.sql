@@ -27,6 +27,22 @@ CREATE TABLE IF NOT EXISTS aihelms.users (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 外部身份绑定表（多 SSO：provider + external_id → 本地用户）
+CREATE TABLE IF NOT EXISTS aihelms.user_external_identities (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES aihelms.users(id) ON DELETE CASCADE,
+    provider VARCHAR(32) NOT NULL,
+    external_id VARCHAR(255) NOT NULL,
+    email VARCHAR(255) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_external_identities_provider_external
+    ON aihelms.user_external_identities (provider, external_id);
+CREATE INDEX IF NOT EXISTS idx_user_external_identities_user_id
+    ON aihelms.user_external_identities (user_id);
+
 -- API Key 表（管理员服务账户 Key，分发给第三方系统调用平台 API）
 CREATE TABLE IF NOT EXISTS aihelms.api_keys (
     id BIGSERIAL PRIMARY KEY,

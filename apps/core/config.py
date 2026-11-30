@@ -62,6 +62,27 @@ class Settings(BaseSettings):
     # 部门读取接口不限绑定 app_code，可与 ai-assistant 等其他子应用共用一把 key
     ai_hub_app_key: str = ""
 
+    # OpenID Connect 统一登录（第二身份源，与 AI Hub 并存）
+    # issuer + client_id 都配置时该登录方式才出现在登录页。
+    oidc_display_name: str = "企业统一登录"
+    oidc_issuer: str = ""  # 如 https://idp.example.com，用于 discovery 与 iss 校验
+    oidc_discovery_url: str = ""  # 可选；默认 {issuer}/.well-known/openid-configuration
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""  # 与密钥同级保管，绝不落日志
+    oidc_scopes: str = "openid profile email"
+    # 管理员映射：角色 claim 命中任一值 = AIHelms 管理员（逗号分隔）
+    oidc_admin_roles: str = ""
+    oidc_roles_claim: str = "roles"  # 部分 IdP 用 groups
+    oidc_username_claim: str = "preferred_username"
+    oidc_email_claim: str = "email"
+    oidc_name_claim: str = "name"
+    oidc_timeout_seconds: float = 10.0
+    oidc_state_ttl_seconds: int = 600  # 授权 state + PKCE verifier 存活时间
+
+    @property
+    def oidc_enabled(self) -> bool:
+        return bool(self.oidc_issuer and self.oidc_client_id)
+
     # P2-F4 Token Broker：把「钉钉身份 → 全域委托票」的换票从 ai-assistant 收归到这里。
     # 凭据提供方是抽象接口（CredentialProvider），首个实现 quanyu。
     mcp_credential_broker_enabled: bool = False

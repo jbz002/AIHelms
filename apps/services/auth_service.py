@@ -55,23 +55,12 @@ async def _upsert_and_sign(
     )
 
     # is_admin 由 app_roles 映射，permissions 仍走本地 RBAC
-    permissions = await get_user_permissions(session, user.id)
-    is_admin = settings.ai_hub_admin_role in app_roles
-    token_data = {
-        "sub": str(user.id),
-        "username": user.username,
-        "is_admin": is_admin,
-        "permissions": permissions,
-        "aihub_user_id": aihub_user_id,
-        "app_roles": app_roles,
-    }
-    token = create_access_token(token_data)
-    # get_db 依赖不自动 commit，SSO upsert 必须显式落库（否则请求结束回滚，用户档案丢失）
-    await session.commit()
-    try:
-        await user_service.provision_user_resources(session, user)
-    except litellm_client.LiteLLMError:
-        logger.exception("provision user resources failed, will retry next login")
+    token = await issue_login_token(
+        session,
+        user,
+        is_admin=settings.ai_hub_admin_role in app_roles,
+        extra_claims={"aihub_user_id": aihub_user_id, "app_roles": app_roles},
+    )
     # SSO 首登部门初始模型授权（一次性，调部门不重复发放）。key 未建成时
     # initialize_pending_model_access 自行跳过，下次登录重试。
     if local_dept and not user.model_departments_initialized:
@@ -83,6 +72,32 @@ async def _upsert_and_sign(
                 "initialize pending model access failed, will retry next login"
             )
     return token, user
+
+
+async def issue_login_token(
+    session: AsyncSession,
+    user: User,
+    *,
+    is_admin: bool,
+    extra_claims: dict,
+) -> str:
+    """签本地 JWT 并补建 LiteLLM 账号/个人主 Key（各 SSO 登录链共用）。"""
+    permissions = await get_user_permissions(session, user.id)
+    token_data = {
+        "sub": str(user.id),
+        "username": user.username,
+        "is_admin": is_admin,
+        "permissions": permissions,
+        **extra_claims,
+    }
+    token = create_access_token(token_data)
+    # get_db 依赖不自动 commit，SSO upsert 必须显式落库（否则请求结束回滚，用户档案丢失）
+    await session.commit()
+    try:
+        await user_service.provision_user_resources(session, user)
+    except litellm_client.LiteLLMError:
+        logger.exception("provision user resources failed, will retry next login")
+    return token
 
 
 async def oauth2_login(session: AsyncSession, code: str) -> tuple[str, User]:
@@ -191,4 +206,18 @@ async def get_current_user_info(session: AsyncSession, user_id: int) -> dict:
             for ur in user.roles
         ],
         "departments": departments,
+    }
+
+
+def list_login_providers() -> dict:
+    """登录页可用的身份源（公开信息，不含任何凭据）。"""
+    return {
+        "aihub": {
+            "enabled": bool(settings.ai_hub_url),
+            "display_name": "AI Hub",
+        },
+        "oidc": {
+            "enabled": settings.oidc_enabled,
+            "display_name": settings.oidc_display_name,
+        },
     }

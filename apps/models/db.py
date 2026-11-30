@@ -60,6 +60,25 @@ class User(Base):
     )
 
 
+class UserExternalIdentity(Base):
+    """外部身份源绑定：一个本地用户可绑定多个 provider（AI Hub / OIDC ...）。"""
+
+    __tablename__ = "user_external_identities"
+    __table_args__ = {"schema": "aihelms"}
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("aihelms.users.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    email: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+
+
 class Department(Base):
     __tablename__ = "departments"
     __table_args__ = {"schema": "aihelms"}
@@ -2016,6 +2035,7 @@ class AuthzDecisionLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
 
 class CredentialExchangeLog(Base):
     """Token Broker 换票审计：只记主体/目标/结果码，**不记票**。"""

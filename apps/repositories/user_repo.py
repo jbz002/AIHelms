@@ -72,6 +72,16 @@ async def find_user_by_username_or_email(
     return result.scalar_one_or_none()
 
 
+async def find_user_by_username(session: AsyncSession, username: str) -> User | None:
+    result = await session.execute(select(User).where(User.username == username))
+    return result.scalar_one_or_none()
+
+
+async def find_user_by_email(session: AsyncSession, email: str) -> User | None:
+    result = await session.execute(select(User).where(User.email == email))
+    return result.scalar_one_or_none()
+
+
 async def find_user_by_email_exclude(
     session: AsyncSession, email: str, exclude_id: int
 ) -> User | None:
