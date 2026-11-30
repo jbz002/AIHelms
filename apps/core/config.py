@@ -109,6 +109,11 @@ class Settings(BaseSettings):
     # 未命中的 server 视为 target_unknown（docs 检索这类不需要全域身份）
     quanyu_target_app_ids: str = ""
     quanyu_bind_url: str = ""  # 未绑定全域账号时给用户看的扫码地址
+    # 第二个提供方（AI Hub 原生应用）的目标映射："server_name:ai-hub 应用编码,..."
+    # 这类应用的用户就在 AI Hub 里，不经全域；Token Broker 直接向 ai-hub 换一张
+    # 「受众 = 该应用」的短时委托票（/api/v1/auth/delegation/exchange）。
+    # 复用 ai_hub_url / ai_hub_app_key，不新增密钥；ai-hub 侧另有调用方/目标应用两道名单。
+    aihub_delegation_targets: str = ""
     quanyu_timeout_seconds: float = 5.0
     quanyu_token_refresh_margin_seconds: int = 60  # 缓存 TTL = expires_in − margin
 

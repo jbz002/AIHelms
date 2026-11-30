@@ -107,6 +107,33 @@ LiteLLM 网关（30710）转发 MCP 时**必须原样透传**，不得改写或�
 
 网关**会改写**的（这是行为不是 bug，消费端已适配）：工具名加 `{label}-` 前缀、`serverInfo.name` 改为 label。升级 LiteLLM / 更换网关实现时，须回归验证上表三项透传（握手探测法见 ai-assistant 仓 2026-09-22 部署记录）。
 
+### 5.3 换票与委托（Token Broker 的两个提供方，2026-11-30）
+
+`tools/call` 到达业务适配器时带的是 `X-AI-Delegation`——**AIHelms 以「当前用户」为主体换到的短时委托票**。换票由 Token Broker 统一做，提供方是抽象接口（`apps/services/credential_broker.py` 的 `CredentialProvider`：`supports` / `target_ref` / `is_configured` / `exchange`），按目标 server 选：
+
+| 提供方 | 适用 | 配置 | 票由谁签 |
+|---|---|---|---|
+| `quanyu`（首个实现） | 用户身份在全域（钉钉 → 全域认证中心） | `QUANYU_AUTH_URL` / `QUANYU_APP_ID` / `QUANYU_APP_SECRET`；目标映射 `QUANYU_TARGET_APP_IDS="server_name:appId,..."` | 全域认证中心 |
+| `aihub`（2026-11-30 新增） | 用户本来就在 AI Hub（原生应用，如 trade-follow） | 复用 `AI_HUB_URL` / `AI_HUB_APP_KEY`（不新增密钥）；目标映射 `AIHUB_DELEGATION_TARGETS="server_name:app_code,..."` | AI Hub：`POST /api/v1/auth/delegation/exchange` |
+
+要点：
+
+- **选哪个看名单**：`aihub` 名单命中的 server 走 AI Hub，不查钉钉/全域，也不需要全域密钥；未命中再按原来的全域规则。映射文件里 `server_name` 严格匹配，拼错即 `target_unknown`。
+- **fail-closed**：server 被登记为原生、但 `AI_HUB_URL`/`AI_HUB_APP_KEY` 没配或换票失败，回 `provider_unavailable`——**不会悄悄退化成没有身份的调用**。消费端（ai-assistant `mcp_proxy`）对原生 server 只认 Broker，同理不回落旧 HMAC。
+- **稳定原因码**（给界面/模型看的那句话在下游映射）：
+
+  | 码 | 含义 | 谁该处理 |
+  |---|---|---|
+  | `subject_not_entitled` | 这个人现在进不了目标应用（AI Hub 的访问权校验没过） | 目标应用管理员开通 |
+  | `caller_not_allowed` → 归一成 `provider_unavailable` | AIHelms 自己不在 AI Hub 的调用方名单里 | 平台 |
+  | `provider_unavailable` | key 无效 / 上游不可达 / 上游返非 200 | 平台 |
+  | `target_unknown` | 这个 server 没登记目标 | 平台 |
+  | `subject_not_bound` | 全域那边这个人还没绑定 | 本人（按 `QUANYU_BIND_URL` 去绑） |
+- **缓存**：按（主体, 目标）缓存，TTL = `expires_in − quanyu_token_refresh_margin_seconds`（默认留 60 秒余量）；票被下游拒（403）时作废缓存、重换一张再重试一次。AI Hub 委托票默认 300 秒 → 缓存约 4 分钟。
+- **红线**：票与 key 一律不落日志；日志只写 trace、主体、目标、结果码。
+
+原理与四道闸见 AI Hub 侧文档 `AIHub统一鉴权6种方式-心智模型.md`「方式六 → 委托票」一节；平台侧接线与部署顺序见 ai-assistant 仓 `docs/MCP-App接入指南.md` §7.3.1、§9.5。
+
 ---
 
 ## 6. 消费端行为（ai-assistant / LibreChat，知悉即可）

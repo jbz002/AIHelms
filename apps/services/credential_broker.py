@@ -8,6 +8,11 @@
       → 提供方换票：POST {quanyu_auth_url}/aiIdentity/exchange
       ← { header, token, expires_in }
 
+第二个提供方 ``aihub``（AI Hub 原生应用）：这类应用（如外贸跟单系统）的用户本来就在
+AI Hub 里，不经全域，由 AI Hub 亲自签一张「受众 = 该应用」的短时委托票——
+``POST {ai_hub_url}/api/v1/auth/delegation/exchange``，主体原样传 aihub_user_id，
+AI Hub 校验「本人有权进入目标应用」后才签。按 ``aihub_delegation_targets`` 选提供方。
+
 契约见 `03` §6。三条硬约束：
 
 1. **票不进日志**：审计只记主体、目标、结果码与耗时；这是 02 §7 的红线。
@@ -46,6 +51,9 @@ R_EXCHANGED = "exchanged"
 R_TARGET_UNKNOWN = "target_unknown"
 R_SUBJECT_NOT_BOUND = "subject_not_bound"
 R_PROVIDER_UNAVAILABLE = "provider_unavailable"
+# aihub 提供方专用：该用户进不了目标应用（ai-hub 换票接口 403）。与「未绑定」分开——
+# 这类应用的用户不需要绑定全域，给「去绑定」的引导只会误导
+R_SUBJECT_NOT_ENTITLED = "subject_not_entitled"
 
 _CACHE_PREFIX = "aihelms:cred:"
 _LOCK_PREFIX = "aihelms:lock:cred:"
@@ -104,6 +112,19 @@ class CredentialResult:
 # ----------------------------------------------------------------------
 
 
+def _lookup(mapping_raw: str, target: str) -> str:
+    """在 "server_name:ref,..." 映射里按白名单严格匹配；未命中返回空串。"""
+    name = (target or "").strip()
+    for item in (mapping_raw or "").split(","):
+        item = item.strip()
+        if not item or ":" not in item:
+            continue
+        key, _, ref = item.partition(":")
+        if key.strip() == name and ref.strip():
+            return ref.strip()
+    return ""
+
+
 def target_app_for(target: str) -> str:
     """MCP server_name → 目标平台 appId；不在映射内返回空串（= target_unknown）。
 
@@ -111,18 +132,21 @@ def target_app_for(target: str) -> str:
     未命中的 server（如文档检索）不需要全域身份，调用方据此跳过换票、不注入身份头。
     映射整体为空时才沿用单目标形态 ``quanyu_target_app_id``。
     """
-    mapping = [item.strip() for item in (settings.quanyu_target_app_ids or "").split(",")]
-    mapping = [item for item in mapping if item]
-    name = (target or "").strip()
-    if mapping:
-        for item in mapping:
-            if ":" not in item:
-                continue
-            key, _, app_id = item.partition(":")
-            if key.strip() == name and app_id.strip():
-                return app_id.strip()
-        return ""
+    entries = [
+        item.strip() for item in (settings.quanyu_target_app_ids or "").split(",")
+    ]
+    if any(entries):
+        return _lookup(settings.quanyu_target_app_ids, target)
     return (settings.quanyu_target_app_id or "").strip()
+
+
+def aihub_app_for(target: str) -> str:
+    """MCP server_name → ai-hub 应用编码（``aihub_delegation_targets``）；不在映射内返回空串。
+
+    映射本身就是白名单：只有登记在这里的 server 才走 AI Hub 原生换票，没登记的不会被
+    拿去 ai-hub 换票（那边还有一道目标应用名单）。
+    """
+    return _lookup(settings.aihub_delegation_targets, target)
 
 
 # ----------------------------------------------------------------------
@@ -131,14 +155,23 @@ def target_app_for(target: str) -> str:
 
 
 class CredentialProvider(Protocol):
-    """凭据提供方。后续可加 oauth / id_jag，注册进 ``_PROVIDERS`` 即可。"""
+    """凭据提供方。后续可加 oauth / id_jag，注册进 ``_PROVIDERS`` 即可。
+
+    ``target_ref`` 是目标在该提供方那边的标识（全域 appId / ai-hub 应用编码）；
+    ``is_configured`` 是该提供方的密钥与地址是否配齐。两者都由提供方自己回答——
+    主流程不关心目标长什么样、要哪些密钥。
+    """
 
     name: str
 
     def supports(self, target: str) -> bool: ...
 
+    def target_ref(self, target: str) -> str: ...
+
+    def is_configured(self) -> bool: ...
+
     async def exchange(
-        self, subject_type: str, subject_id: str, app_id: str
+        self, subject_type: str, subject_id: str, target_ref: str
     ) -> ExchangedCredential: ...
 
 
@@ -150,15 +183,56 @@ class QuanyuProvider:
     def supports(self, target: str) -> bool:
         return bool(target_app_for(target))
 
+    def target_ref(self, target: str) -> str:
+        return target_app_for(target)
+
+    def is_configured(self) -> bool:
+        return bool(
+            settings.quanyu_auth_url
+            and settings.quanyu_app_id
+            and settings.quanyu_app_secret
+        )
+
     async def exchange(
-        self, subject_type: str, subject_id: str, app_id: str
+        self, subject_type: str, subject_id: str, target_ref: str
     ) -> ExchangedCredential:
         dt_type, dt_value = await _resolve_dingtalk_identity(subject_id)
-        token, expires_in = await _call_quanyu_exchange(dt_type, dt_value, app_id)
+        token, expires_in = await _call_quanyu_exchange(dt_type, dt_value, target_ref)
         return ExchangedCredential(header=DELEGATION_HEADER, token=token, expires_in=expires_in)
 
 
-_PROVIDERS: list[CredentialProvider] = [QuanyuProvider()]
+class AihubDelegationProvider:
+    """AI Hub 原生应用：AI Hub 用户 → 受众为该应用的短时委托票（由 AI Hub 亲自签）。
+
+    与全域提供方的区别：这类应用的用户就在 AI Hub 里，不需要钉钉/全域这一跳——
+    主体（aihub_user_id）原样交给 AI Hub，由它校验「本人有权进入目标应用」后签票。
+    复用 ``ai_hub_url`` / ``ai_hub_app_key``（已用于查用户档案），不新增密钥。
+    """
+
+    name = "aihub"
+
+    def supports(self, target: str) -> bool:
+        return bool(aihub_app_for(target))
+
+    def target_ref(self, target: str) -> str:
+        return aihub_app_for(target)
+
+    def is_configured(self) -> bool:
+        return bool(
+            (settings.ai_hub_url or "").strip()
+            and (settings.ai_hub_app_key or "").strip()
+        )
+
+    async def exchange(
+        self, subject_type: str, subject_id: str, target_ref: str
+    ) -> ExchangedCredential:
+        token, expires_in = await _call_aihub_delegation(subject_id, target_ref)
+        return ExchangedCredential(
+            header=DELEGATION_HEADER, token=token, expires_in=expires_in
+        )
+
+
+_PROVIDERS: list[CredentialProvider] = [QuanyuProvider(), AihubDelegationProvider()]
 
 
 def _provider_for(target: str) -> CredentialProvider | None:
@@ -169,11 +243,8 @@ def _provider_for(target: str) -> CredentialProvider | None:
 
 
 def is_configured() -> bool:
-    return bool(
-        settings.quanyu_auth_url
-        and settings.quanyu_app_id
-        and settings.quanyu_app_secret
-    )
+    """全域提供方是否配齐（兼容旧调用点）。"""
+    return QuanyuProvider().is_configured()
 
 
 # ----------------------------------------------------------------------
@@ -279,6 +350,72 @@ async def _call_quanyu_exchange(
     return token, expires_in
 
 
+async def _call_aihub_delegation(subject_id: str, app_code: str) -> tuple[str, int]:
+    base = (settings.ai_hub_url or "").strip().rstrip("/")
+    try:
+        async with httpx.AsyncClient(
+            timeout=settings.quanyu_timeout_seconds, trust_env=False
+        ) as client:
+            resp = await client.post(
+                f"{base}/api/v1/auth/delegation/exchange",
+                json={"user_id": subject_id, "target_app_code": app_code},
+                headers={"Authorization": f"Bearer {settings.ai_hub_app_key}"},
+            )
+    except httpx.HTTPError as exc:
+        raise CredentialError(
+            R_PROVIDER_UNAVAILABLE, f"AI Hub 换票请求失败（{type(exc).__name__}）"
+        ) from exc
+
+    if resp.status_code == 403:
+        # 403 的 detail 是 {reason, message}：caller_not_allowed = 本平台不在 ai-hub 的
+        # 调用方名单里（部署配置问题，按不可用处理）；其余一律是「这位用户换不到这个
+        # 应用的票」（目标应用不合条件 / 用户无权访问），对用户只有一种说法
+        reason = _aihub_denied_reason(resp)
+        if reason == "caller_not_allowed":
+            logger.error(
+                "[broker] AI Hub 未把本平台列入委托换票调用方名单（app=%s）", app_code
+            )
+            raise CredentialError(
+                R_PROVIDER_UNAVAILABLE, "AI Hub 拒绝本平台换票（caller_not_allowed）"
+            )
+        logger.info(
+            "[broker] AI Hub 拒绝换票（app=%s, reason=%s）", app_code, reason or "unknown"
+        )
+        raise CredentialError(R_SUBJECT_NOT_ENTITLED, "AI Hub 拒绝换票（403）")
+    if resp.status_code != 200:
+        raise CredentialError(
+            R_PROVIDER_UNAVAILABLE, f"AI Hub 换票 HTTP {resp.status_code}"
+        )
+
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise CredentialError(
+            R_PROVIDER_UNAVAILABLE, "AI Hub 换票返回内容无法解析"
+        ) from exc
+    token = ""
+    expires_in = 0
+    if isinstance(body, dict):
+        token = str(body.get("access_token") or "").strip()
+        try:
+            expires_in = int(body.get("expires_in") or 0)
+        except (TypeError, ValueError):
+            expires_in = 0
+    if not token or expires_in <= 0:
+        raise CredentialError(R_PROVIDER_UNAVAILABLE, "AI Hub 换票未返回有效委托票")
+    return token, expires_in
+
+
+def _aihub_denied_reason(resp: httpx.Response) -> str:
+    """从 ai-hub 的 403 里取原因码；响应不是预期的形态时返回空串（按「用户换不到票」处理）。"""
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return str(detail.get("reason") or "").strip() if isinstance(detail, dict) else ""
+
+
 # ----------------------------------------------------------------------
 # 缓存（Redis；不可用时降级为直换）
 # ----------------------------------------------------------------------
@@ -368,13 +505,13 @@ async def _exchange_inner(
         return CredentialResult(
             ok=False, reason_code=R_TARGET_UNKNOWN, provider=""
         )
-    if not is_configured():
-        logger.error("[broker] 未配置 quanyu_auth_url / app_id / app_secret")
+    if not provider.is_configured():
+        logger.error("[broker] 提供方 %s 的地址/密钥未配置", provider.name)
         return CredentialResult(
             ok=False, reason_code=R_PROVIDER_UNAVAILABLE, provider=provider.name
         )
 
-    app_id = target_app_for(target)
+    target_ref = provider.target_ref(target)
     margin = max(settings.quanyu_token_refresh_margin_seconds, 0)
     key = _cache_key(subject_type, subject_id, target, actor_kind)
 
@@ -388,7 +525,7 @@ async def _exchange_inner(
             if cached:
                 return _ok(cached, provider.name, cached=True)
             return await _exchange_and_store(
-                provider, subject_type, subject_id, app_id, key, margin
+                provider, subject_type, subject_id, target_ref, key, margin
             )
     except LockBusyError:
         # 别人正在换：等一下再看缓存，别把认证中心打爆
@@ -399,7 +536,7 @@ async def _exchange_inner(
                 return _ok(cached, provider.name, cached=True)
         logger.info("[broker] 等锁超时，直换（subject=%s target=%s）", subject_type, target)
         return await _exchange_and_store(
-            provider, subject_type, subject_id, app_id, key, margin
+            provider, subject_type, subject_id, target_ref, key, margin
         )
 
 
@@ -419,12 +556,12 @@ async def _exchange_and_store(
     provider: CredentialProvider,
     subject_type: str,
     subject_id: str,
-    app_id: str,
+    target_ref: str,
     key: str,
     margin: int,
 ) -> CredentialResult:
     try:
-        cred = await provider.exchange(subject_type, subject_id, app_id)
+        cred = await provider.exchange(subject_type, subject_id, target_ref)
     except CredentialError as exc:
         # 只记稳定码与一句话，不回显上游报文/凭据
         logger.info("[broker] 换票失败（%s, %s）", exc.code, exc.message)
