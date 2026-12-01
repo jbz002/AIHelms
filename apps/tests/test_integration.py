@@ -301,6 +301,39 @@ async def test_known_user_reused_without_provision(_stub_provision):
 
 
 @pytest.mark.asyncio
+async def test_users_sharing_an_id_prefix_get_separate_rows(_stub_provision):
+    """同秒创建的两个人必须各自建档。
+
+    AI Hub 用户 id 是 Mongo ObjectId，前 4 字节是秒级时间戳：占位用户名若截成 id[:8]，
+    两个人会撞名，upsert 按用户名复用旧账号就把后者并进前者（2026-12-01 线上撞出）。
+    """
+    first = "aihub-int-test-same-second-1"
+    second = "aihub-int-test-same-second-2"  # 与 first 前 8 位相同
+    async with _session() as s1:
+        u1 = await integration_service.get_user_by_aihub_id(s1, first)
+    async with _session() as s2:
+        u2 = await integration_service.get_user_by_aihub_id(s2, second)
+
+    assert u1.id != u2.id
+    assert u1.aihub_user_id == first
+    assert u2.aihub_user_id == second
+    assert u1.username != u2.username
+    assert _stub_provision.await_count == 2
+
+    async with _session() as s:
+        rows = (
+            (
+                await s.execute(
+                    select(User).where(User.aihub_user_id.in_([first, second]))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert {row.aihub_user_id for row in rows} == {first, second}
+
+
+@pytest.mark.asyncio
 async def test_disabled_user_rejected():
     await _seed_user(UID, is_active=False)
     async with _session() as session:

@@ -28,11 +28,17 @@ AIHUB_PROVIDER = "aihub"
 
 
 async def _upsert_integration_user(session: AsyncSession, aihub_user_id: str) -> User:
-    """未知用户占位建档（同 SSO 首登占位逻辑）；后续 SSO 登录会补全档案。"""
+    """未知用户占位建档（同 SSO 首登占位逻辑）；后续 SSO 登录会补全档案。
+
+    占位用户名必须用**完整**的 AI Hub 用户 id：AI Hub 的用户 id 是 Mongo ObjectId，前 4 字节是
+    秒级时间戳，`:8` 截断会让同一秒创建的两个人拿到同一个占位名；而 upsert 在 aihub_user_id
+    未命中时会按用户名复用旧账号，于是后者被并进前者（拿到前者的个人模型 key、额度记在前者
+    账上，PDP 又按 aihub_user_id 查不到本人 → 一律 no_grant）。批量导入员工时尤其容易成批触发。
+    """
     user = await user_repo.upsert_user_from_aihub(
         session,
         aihub_user_id=aihub_user_id,
-        username=f"aihub_{aihub_user_id[:8]}",
+        username=f"aihub_{aihub_user_id}",
         email=f"{aihub_user_id}@aihub.local",
         display_name="",
         aihub_department_id=None,

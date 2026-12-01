@@ -25,7 +25,9 @@ async def _upsert_and_sign(
     """upsert 本地用户档案 + 签本地 JWT。OAuth2/Ticket 两条登录链共用后半段。"""
     aihub_user_id = str(aihub_user["id"])
     email = aihub_user.get("email") or f"{aihub_user_id}@aihub.local"
-    username = aihub_user.get("username") or f"aihub_{aihub_user_id[:8]}"
+    username = aihub_user.get("username") or f"aihub_{aihub_user_id}"
+    # 兜底名用完整 id，不用 id[:8]：ObjectId 前 8 位是秒级时间戳，同一秒创建的两个人会撞名，
+    # 而 upsert 会按用户名复用旧账号 → 后者被并进前者（见 integration_service 同处注释）。
     user = await user_repo.upsert_user_from_aihub(
         session,
         aihub_user_id=aihub_user_id,

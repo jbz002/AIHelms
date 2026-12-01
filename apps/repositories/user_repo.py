@@ -117,11 +117,14 @@ async def upsert_user_from_aihub(
     aihub_department_id: str | None,
     phone: str = "",
 ) -> User:
-    """按 aihub_user_id 查/建本地用户档案。SSO 登录专用，不写密码。
+    """按 aihub_user_id 查/建本地用户档案。SSO 登录与集成占位两条路共用，不写密码。
 
     绑定顺序：先 aihub_user_id（SSO 回访），再 username（首次登录复用本地同名账号，
     如本地 admin），都没有则新建。已绑定时不覆盖 email/username，避免 unique 冲突。
     新建或当前无角色时绑默认 user 角色，保证列表/编辑/权限一致；部门中间表不碰。
+
+    ⚠️ 按 username 复用意味着**调用方合成的用户名必须对每个 AI Hub 用户唯一**——
+    占位建档用完整 id（`aihub_<完整 id>`），不要截断（见 integration_service）。
     """
     user = await find_user_by_aihub_user_id(session, aihub_user_id)
     if user is None:
