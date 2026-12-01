@@ -39,23 +39,28 @@ def _mock_aihub_client(
     app_roles: list[str] | None = None,
     aihub_user: dict | None = None,
 ) -> AsyncMock:
-    """构造 mock httpx.AsyncClient，/token + /me 响应可控。"""
+    """构造 mock httpx.AsyncClient，/token + /me 响应可控。
+
+    /me 在生产返回完整 UserInfoResponse（id/username/real_name/department_* 与 app_roles 同一份），
+    而 oauth2_login 优先用 /me 的字段落库——所以这里 /me 也返回同一份 user，
+    不能只给 app_roles（只给 app_roles 会被当成整个用户，_upsert_and_sign 直接 KeyError: 'id'）。
+    """
+    user = aihub_user or {
+        "id": "aihub-uid-sso-test",
+        "username": "sso_test_user",
+        "email": "sso_test@aihub.local",
+        "real_name": "SSO Test",
+        "department_id": None,
+    }
     post_resp = MagicMock()
     post_resp.status_code = token_status
     post_resp.json.return_value = {
         "access_token": "aihub-token-xxx",
-        "user": aihub_user
-        or {
-            "id": "aihub-uid-sso-test",
-            "username": "sso_test_user",
-            "email": "sso_test@aihub.local",
-            "real_name": "SSO Test",
-            "department_id": None,
-        },
+        "user": user,
     }
     get_resp = MagicMock()
     get_resp.status_code = 200
-    get_resp.json.return_value = {"app_roles": app_roles or []}
+    get_resp.json.return_value = {**user, "app_roles": app_roles or []}
 
     client = AsyncMock()
     client.post = AsyncMock(return_value=post_resp)
@@ -158,6 +163,48 @@ async def test_oauth2_login_upsert_idempotent_reuses_local_user(monkeypatch):
     await _cleanup_aihub_user("aihub-uid-idem")
 
 
+@pytest.mark.asyncio
+async def test_oauth2_login_prefers_me_over_token_user(monkeypatch):
+    """落库用 /me 的字段：/token 的 user 可能缺姓名/部门名，/me 才是完整的那一份。"""
+    _configure_sso(monkeypatch)
+    token_user = {
+        "id": "aihub-uid-me-test",
+        "username": "sso_me_user",
+        "email": "sso_me@aihub.local",
+        "real_name": "token 里的旧名",
+        "department_id": "aihub-dept-me-test",
+    }
+    client = _mock_aihub_client(aihub_user=token_user)
+    client.get.return_value.json.return_value = {
+        **token_user,
+        "real_name": "me 里的新名",
+        "department_name": "SSO落库部",
+        "app_roles": ["aihelms-admin"],
+    }
+    with patch("services.auth_service.httpx.AsyncClient", return_value=client):
+        session = _session()
+        try:
+            token, user = await auth_service.oauth2_login(session, "code-me")
+        finally:
+            await session.close()
+
+    payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
+    assert payload["is_admin"] is True
+    assert user.display_name == "me 里的新名"
+
+    async with _session() as s:
+        dept = (
+            await s.execute(
+                select(Department).where(
+                    Department.aihub_department_id == "aihub-dept-me-test"
+                )
+            )
+        ).scalar_one_or_none()
+    assert dept is not None and dept.name == "SSO落库部"
+
+    await _cleanup_dept_sync("aihub-uid-me-test", "aihub-dept-me-test")
+
+
 def _mock_aihub_ticket_client(
     *,
     verify_status: int = 200,
@@ -217,37 +264,32 @@ async def test_ticket_login_invalid_ticket_raises_unauthorized(monkeypatch):
 def _mock_aihub_client_with_dept(
     *, dept_id: str, dept_name: str, app_roles: list[str] | None = None
 ) -> AsyncMock:
-    """mock httpx.AsyncClient：/me 返回 app_roles+department_id，/departments/{id} 返回 name。"""
+    """mock httpx.AsyncClient：/me 返回完整用户（含 department_id + department_name + app_roles）。
+
+    部门名现在走用户信息里的 department_name，代码不再调 /departments/{id}。
+    """
+    user = {
+        "id": "aihub-uid-dept-test",
+        "username": "sso_dept_user",
+        "email": "sso_dept@aihub.local",
+        "real_name": "Dept Test",
+        "department_id": dept_id,
+        "department_name": dept_name,
+    }
     post_resp = MagicMock()
     post_resp.status_code = 200
     post_resp.json.return_value = {
         "access_token": "aihub-token-dept",
-        "user": {
-            "id": "aihub-uid-dept-test",
-            "username": "sso_dept_user",
-            "email": "sso_dept@aihub.local",
-            "real_name": "Dept Test",
-            "department_id": dept_id,
-        },
+        "user": user,
     }
 
-    def _get(url, params=None, headers=None):  # type: ignore[no-untyped-def]
-        resp = MagicMock()
-        resp.status_code = 200
-        if "/api/v1/auth/me" in url:
-            resp.json.return_value = {
-                "app_roles": app_roles or [],
-                "department_id": dept_id,
-            }
-        elif "/api/v1/departments/" in url:
-            resp.json.return_value = {"name": dept_name, "code": "test-dept"}
-        else:
-            resp.json.return_value = {}
-        return resp
+    get_resp = MagicMock()
+    get_resp.status_code = 200
+    get_resp.json.return_value = {**user, "app_roles": app_roles or []}
 
     client = AsyncMock()
     client.post = AsyncMock(return_value=post_resp)
-    client.get = AsyncMock(side_effect=_get)
+    client.get = AsyncMock(return_value=get_resp)
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
     return client
