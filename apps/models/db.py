@@ -848,6 +848,32 @@ class LlmCallLog(Base):
     synced_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
+class LlmCallSummary(Base):
+    """超期 LLM 日志的摘要：用户原话 + 最后一次模型输出。"""
+
+    __tablename__ = "llm_call_summaries"
+    __table_args__ = {"schema": "aihelms"}
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    last_request_id: Mapped[str] = mapped_column(
+        String(500), unique=True, nullable=False
+    )
+    session_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ai_key_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_group: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    provider: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    request_count: Mapped[int] = mapped_column(Integer, default=0)
+    user_messages: Mapped[list] = mapped_column(JSONB, default=list)
+    final_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
 class SkillUsageLog(Base):
     __tablename__ = "skill_usage_logs"
     __table_args__ = {"schema": "aihelms"}

@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Download } from 'lucide-vue-next'
 import LlmLogsTab from './tabs/LlmLogsTab.vue'
+import LlmSummaryTab from './tabs/LlmSummaryTab.vue'
 import McpLogsTab from './tabs/McpLogsTab.vue'
 import SkillLogsTab from './tabs/SkillLogsTab.vue'
 import AgentLogsTab from './tabs/AgentLogsTab.vue'
@@ -12,6 +13,7 @@ const router = useRouter()
 
 const TABS = [
   { value: 'llm', label: '模型调用', component: LlmLogsTab },
+  { value: 'llm-summary', label: '历史摘要', component: LlmSummaryTab },
   { value: 'mcp', label: 'MCP 调用', component: McpLogsTab },
   { value: 'skill', label: 'Skill 使用', component: SkillLogsTab },
   { value: 'agent', label: '智能体使用', component: AgentLogsTab },

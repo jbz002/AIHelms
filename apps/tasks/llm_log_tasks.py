@@ -11,7 +11,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,7 @@ from models.db import (
     AiKey,
     Credential,
     LlmCallLog,
+    LlmCallSummary,
     Model,
     ModelDeployment,
     Provider,
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 SPEND_LOG_BATCH_SIZE = 1000
 SPEND_LOG_MAX_BATCHES_PER_RUN = 50
+LOG_CLEANUP_BATCH_SIZE = 200
+LOG_DELETE_BATCH_SIZE = 2000
 
 
 def _run_async(coro):
@@ -152,6 +155,126 @@ def _messages_from_payload(
     if isinstance(proxy_input, str) and proxy_input:
         return [{"role": "user", "content": proxy_input}]
     return None
+
+
+def _content_text(content: object) -> str:
+    """提取文本块，忽略工具调用、工具结果和图片。"""
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            if block.strip():
+                parts.append(block.strip())
+            continue
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") in {"tool_use", "tool_result", "image", "input_image"}:
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            parts.append(text.strip())
+    return "\n".join(parts)
+
+
+def _iter_message_items(messages: object) -> list[dict]:
+    if isinstance(messages, dict):
+        for key in ("messages", "input"):
+            value = messages.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+        return [messages]
+    if isinstance(messages, list):
+        return [item for item in messages if isinstance(item, dict)]
+    return []
+
+
+def _extract_user_messages(messages: object) -> list[str]:
+    """提取用户原话（含过程中每轮说的话），保持顺序并去重。"""
+    texts: list[str] = []
+    seen: set[str] = set()
+    for item in _iter_message_items(messages):
+        if item.get("role") not in ("user", "human"):
+            continue
+        text = _content_text(item.get("content"))
+        if text and text not in seen:
+            seen.add(text)
+            texts.append(text)
+    return texts
+
+
+def _extract_assistant_text(response: object) -> str | None:
+    """从 OpenAI / Anthropic / Responses 响应格式中提取最终助手文本。"""
+    if isinstance(response, str):
+        text = response.strip()
+        return text if text and text != "{}" else None
+    if not isinstance(response, dict):
+        return None
+    choices = response.get("choices")
+    if isinstance(choices, list):
+        for choice in reversed(choices):
+            if not isinstance(choice, dict):
+                continue
+            message = choice.get("message")
+            if isinstance(message, dict):
+                text = _content_text(message.get("content"))
+                if text:
+                    return text
+            text = _content_text(choice.get("text"))
+            if text:
+                return text
+    text = _content_text(response.get("content"))
+    if text:
+        return text
+    output = response.get("output")
+    if isinstance(output, list):
+        for item in reversed(output):
+            if isinstance(item, dict):
+                text = _content_text(item.get("content"))
+                if text:
+                    return text
+    for key in ("output_text", "text"):
+        value = response.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _summary_values(
+    first_row,
+    last_row,
+    session_id: str | None,
+    user_messages: list[str],
+    final_response: str | None,
+    request_count: int,
+) -> dict | None:
+    if not user_messages and not final_response:
+        return None
+    return {
+        "last_request_id": last_row[1],
+        "session_id": session_id,
+        "user_id": last_row[2],
+        "ai_key_id": last_row[3],
+        "model": last_row[4],
+        "model_group": last_row[5],
+        "provider": last_row[6],
+        "started_at": first_row[7],
+        "ended_at": last_row[8] or last_row[7],
+        "request_count": request_count,
+        "user_messages": user_messages,
+        "final_response": final_response,
+    }
+
+
+async def _save_summary(session: AsyncSession, values: dict) -> None:
+    await session.execute(
+        insert(LlmCallSummary)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=["last_request_id"])
+    )
+    await session.commit()
 
 
 def _max_spend_cursor(rows) -> tuple[datetime, str] | None:
@@ -306,7 +429,7 @@ async def _sync() -> None:
 
 
 async def _reconcile() -> None:
-    """对账兜底同步近 30 天漏掉的 LLM 调用日志。"""
+    """对账兜底同步近 30 天漏掉的日志（实际受 LiteLLM SpendLogs 保留窗口限制）。"""
     try:
         async with get_worker_session_factory()() as session:
             await _ensure_spend_logs_cursor_index(session)
@@ -701,23 +824,175 @@ async def _recalc_cost(batch_size: int) -> dict[str, int]:
     return {"processed": processed, "updated": updated}
 
 
-async def _cleanup() -> None:
-    """按 LLM_LOG_RETENTION_DAYS 配置清理过期日志，0 = 不清理。"""
-    retention_days = settings.llm_log_retention_days
-    if retention_days <= 0:
-        logger.info("llm log retention disabled, skip cleanup")
+_SESSION_LOGS_SQL = text(
+    "SELECT id, request_id, user_id, ai_key_id, model, model_group, provider, "
+    "started_at, ended_at, messages, response "
+    "FROM aihelms.llm_call_logs "
+    "WHERE session_id = :session_id AND started_at < :cutoff "
+    "  AND (started_at, id) > (:cursor_started, :cursor_id) "
+    "ORDER BY started_at ASC, id ASC LIMIT :batch_size"
+)
+
+_ORPHAN_LOGS_SQL = text(
+    "SELECT id, request_id, user_id, ai_key_id, model, model_group, provider, "
+    "started_at, ended_at, messages, response "
+    "FROM aihelms.llm_call_logs "
+    "WHERE session_id IS NULL AND started_at < :cutoff AND id > :last_id "
+    "ORDER BY id ASC LIMIT :batch_size"
+)
+
+
+async def _summarize_session(
+    session: AsyncSession, session_id: str, cutoff: datetime
+) -> None:
+    """按会话聚合超期日志：用户原话去重 + 最后一次模型输出。"""
+    user_messages: list[str] = []
+    seen: set[str] = set()
+    final_response: str | None = None
+    first_row = None
+    last_row = None
+    request_count = 0
+    cursor_started = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    cursor_id = 0
+    while True:
+        result = await session.execute(
+            _SESSION_LOGS_SQL,
+            {
+                "session_id": session_id,
+                "cutoff": cutoff,
+                "cursor_started": cursor_started,
+                "cursor_id": cursor_id,
+                "batch_size": LOG_CLEANUP_BATCH_SIZE,
+            },
+        )
+        rows = result.fetchall()
+        if not rows:
+            break
+        for row in rows:
+            first_row = first_row or row
+            last_row = row
+            request_count += 1
+            for user_text in _extract_user_messages(row[9]):
+                if user_text not in seen:
+                    seen.add(user_text)
+                    user_messages.append(user_text)
+            response_text = _extract_assistant_text(row[10])
+            if response_text:
+                final_response = response_text
+            cursor_started, cursor_id = row[7], row[0]
+        if len(rows) < LOG_CLEANUP_BATCH_SIZE:
+            break
+
+    if first_row is None or last_row is None:
         return
-    before = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    values = _summary_values(
+        first_row, last_row, session_id, user_messages, final_response, request_count
+    )
+    if values is not None:
+        await _save_summary(session, values)
+
+
+async def _summarize_orphan_logs(session: AsyncSession, cutoff: datetime) -> None:
+    """没有 session_id 的调用逐条生成摘要。"""
+    last_id = 0
+    while True:
+        result = await session.execute(
+            _ORPHAN_LOGS_SQL,
+            {
+                "cutoff": cutoff,
+                "last_id": last_id,
+                "batch_size": LOG_CLEANUP_BATCH_SIZE,
+            },
+        )
+        rows = result.fetchall()
+        if not rows:
+            break
+        for row in rows:
+            last_id = row[0]
+            user_messages = _extract_user_messages(row[9])
+            final_response = _extract_assistant_text(row[10])
+            values = _summary_values(row, row, None, user_messages, final_response, 1)
+            if values is not None:
+                await _save_summary(session, values)
+        if len(rows) < LOG_CLEANUP_BATCH_SIZE:
+            break
+
+
+async def _summarize_expired_logs(session: AsyncSession, cutoff: datetime) -> None:
+    result = await session.execute(
+        text(
+            "SELECT DISTINCT session_id FROM aihelms.llm_call_logs "
+            "WHERE session_id IS NOT NULL AND started_at < :cutoff"
+        ),
+        {"cutoff": cutoff},
+    )
+    for (session_id,) in result.fetchall():
+        await _summarize_session(session, session_id, cutoff)
+    await _summarize_orphan_logs(session, cutoff)
+
+
+async def _delete_expired_logs(session: AsyncSession, cutoff: datetime) -> int:
+    total = 0
+    while True:
+        result = await session.execute(
+            text(
+                "DELETE FROM aihelms.llm_call_logs WHERE id IN ("
+                "  SELECT id FROM aihelms.llm_call_logs "
+                "  WHERE started_at < :cutoff ORDER BY id LIMIT :batch_size"
+                ")"
+            ),
+            {"cutoff": cutoff, "batch_size": LOG_DELETE_BATCH_SIZE},
+        )
+        deleted = result.rowcount or 0
+        total += deleted
+        await session.commit()
+        if deleted < LOG_DELETE_BATCH_SIZE:
+            break
+    return total
+
+
+async def _cleanup_litellm_spend_logs(session: AsyncSession) -> None:
+    """清理 LiteLLM 侧冗余 SpendLogs，平台已同步故只留短期窗口。"""
+    retention_days = settings.litellm_spend_log_retention_days
+    if retention_days <= 0:
+        return
+    cutoff = _to_utc_naive(datetime.now(timezone.utc) - timedelta(days=retention_days))
+    total = 0
+    while True:
+        result = await session.execute(
+            text(
+                'DELETE FROM public."LiteLLM_SpendLogs" WHERE request_id IN ('
+                '  SELECT request_id FROM public."LiteLLM_SpendLogs" '
+                '  WHERE COALESCE("endTime", "startTime") < :cutoff '
+                '  ORDER BY COALESCE("endTime", "startTime") LIMIT :batch_size'
+                ")"
+            ),
+            {"cutoff": cutoff, "batch_size": LOG_DELETE_BATCH_SIZE},
+        )
+        deleted = result.rowcount or 0
+        total += deleted
+        await session.commit()
+        if deleted < LOG_DELETE_BATCH_SIZE:
+            break
+    if total:
+        logger.info("cleaned %d LiteLLM spend logs before %s", total, cutoff)
+
+
+async def _cleanup() -> None:
+    """超期日志先提炼摘要再删除；LiteLLM 冗余 SpendLogs 只留短期窗口。"""
     try:
         async with get_worker_session_factory()() as session:
-            result = await session.execute(
-                delete(LlmCallLog).where(LlmCallLog.started_at < before)
-            )
-            await session.commit()
-        deleted = result.rowcount or 0
+            await _cleanup_litellm_spend_logs(session)
+            retention_days = settings.llm_log_retention_days
+            if retention_days <= 0:
+                logger.info("llm log retention disabled, skip cleanup")
+                return
+            cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+            await _summarize_expired_logs(session, cutoff)
+            deleted = await _delete_expired_logs(session, cutoff)
         logger.info(
             "cleaned llm call logs before %s, deleted=%s",
-            before.isoformat(),
+            cutoff.isoformat(),
             deleted,
         )
     except Exception:  # noqa: BLE001

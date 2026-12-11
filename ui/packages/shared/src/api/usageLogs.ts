@@ -5,6 +5,9 @@ import type {
   LlmLog,
   LlmLogDetail,
   LlmLogFilters,
+  LlmLogSummary,
+  LlmLogSummaryDetail,
+  LlmLogSummaryFilters,
   LogListResult,
   McpLog,
   McpLogDetail,
@@ -27,6 +30,12 @@ export interface LlmLogQuery extends CommonQuery {
   models?: string
   provider?: string
   status?: 'success' | 'failure'
+}
+
+export interface LlmLogSummaryQuery extends CommonQuery {
+  ai_key_id?: number
+  model?: string
+  session_id?: string
 }
 
 export interface McpLogQuery extends CommonQuery {
@@ -56,6 +65,22 @@ export function getLlmLogById(id: number): Promise<LlmLogDetail> {
 
 export function getLlmLogFilters(): Promise<LlmLogFilters> {
   return request<LlmLogFilters>('/api/v1/usage-logs/llm/filters')
+}
+
+export function getLlmLogSummaries(
+  query: LlmLogSummaryQuery = {},
+): Promise<LogListResult<LlmLogSummary>> {
+  return request<LogListResult<LlmLogSummary>>('/api/v1/usage-logs/llm-summaries', {
+    params: { ...query },
+  })
+}
+
+export function getLlmLogSummaryById(id: number): Promise<LlmLogSummaryDetail> {
+  return request<LlmLogSummaryDetail>(`/api/v1/usage-logs/llm-summaries/${id}`)
+}
+
+export function getLlmLogSummaryFilters(): Promise<LlmLogSummaryFilters> {
+  return request<LlmLogSummaryFilters>('/api/v1/usage-logs/llm-summaries/filters')
 }
 
 export function getMcpLogs(query: McpLogQuery = {}): Promise<LogListResult<McpLog>> {

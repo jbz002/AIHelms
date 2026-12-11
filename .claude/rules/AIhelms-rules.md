@@ -61,6 +61,9 @@ AIHelms 是企业 AI 资源管理平台，以 LiteLLM 为底座，通过管理�
 | 表 | 字段 | 类型 | 用途 |
 |----|------|------|------|
 | `public."LiteLLM_VerificationToken"` | `models` | `text[]` | Key 的模型白名单（批量增删用 `array_append` / `array_remove`） |
+| `public."LiteLLM_SpendLogs"` | 整行 DELETE | — | 清理已同步到平台 `llm_call_logs` 的冗余日志副本 |
+
+`LiteLLM_SpendLogs` 的 DELETE 由 `llm_log.cleanup` 每日执行，按 `COALESCE("endTime", "startTime")` 只保留短期窗口（默认 3 天，`LITELLM_SPEND_LOG_RETENTION_DAYS`），不改表结构，不依赖逐条 API。LiteLLM 升级时需复查该表的时间列名与类型。
 
 **缓存影响**：直写库不会主动清除 LiteLLM Key 鉴权缓存。按运行环境的 `general_settings.user_api_key_cache_ttl` 和实际鉴权路径验收撤权生效窗口，不承诺固定 5 秒。
 

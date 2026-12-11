@@ -69,6 +69,67 @@ async def get_llm_log(
     return {"code": 200, "message": "ok", "data": log}
 
 
+# ───────── LLM 历史摘要 ─────────
+
+
+@router.get("/llm-summaries")
+async def list_llm_summaries(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    start_time: datetime | None = Query(None),
+    end_time: datetime | None = Query(None),
+    user_id: int | None = Query(None),
+    ai_key_id: int | None = Query(None),
+    model: str | None = Query(None),
+    session_id: str | None = Query(None),
+    session: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(require_permission("usage_log:read")),
+):
+    content_visible = await usage_log_service.can_view_log_content(
+        session, current_user
+    )
+    result = await usage_log_service.list_llm_summaries(
+        session,
+        page=page,
+        page_size=page_size,
+        content_visible=content_visible,
+        start_time=start_time,
+        end_time=end_time,
+        user_id=user_id,
+        ai_key_id=ai_key_id,
+        model=model,
+        session_id=session_id,
+    )
+    return {"code": 200, "message": "ok", "data": result}
+
+
+@router.get("/llm-summaries/filters")
+async def get_llm_summary_filters(
+    session: AsyncSession = Depends(get_db),
+    _: dict = Depends(require_permission("usage_log:read")),
+):
+    result = await usage_log_service.llm_summary_filters(session)
+    return {"code": 200, "message": "ok", "data": result}
+
+
+@router.get("/llm-summaries/{summary_id}")
+async def get_llm_summary(
+    summary_id: int,
+    session: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(require_permission("usage_log:read")),
+):
+    content_visible = await usage_log_service.can_view_log_content(
+        session, current_user
+    )
+    try:
+        summary = await usage_log_service.get_llm_summary(
+            session, summary_id, content_visible
+        )
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="LLM 历史摘要不存在")
+    return {"code": 200, "message": "ok", "data": summary}
+
+
 # ───────── MCP ─────────
 
 

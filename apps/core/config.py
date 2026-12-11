@@ -237,7 +237,11 @@ class Settings(BaseSettings):
     # 效能聚合（含预算硬阻断判定）间隔秒数。与日志同步间隔共同决定
     # 预算拦截的穿透窗口（最坏 ≈ 两者之和）
     efficiency_aggregate_interval_seconds: int = 300
-    llm_log_retention_days: int = 0  # 0 = 不清理
+    # LLM 日志保留天数：超期日志先提炼成摘要（用户原话 + 最后一次模型输出）
+    # 写入 llm_call_summaries，再删除原始日志；0 = 不清理
+    llm_log_retention_days: int = 40
+    # LiteLLM SpendLogs 冗余副本保留天数。平台已同步落库，原表只留短期窗口兜底
+    litellm_spend_log_retention_days: int = 3
 
     # 导出任务记录保留天数（0 = 不清理）
     export_task_retention_days: int = 7

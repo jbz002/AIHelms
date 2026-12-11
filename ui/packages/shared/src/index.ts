@@ -88,15 +88,19 @@ export {
 export type {
   UsageLogUser, UsageLogAiKey, UsageLogMcpServer, UsageLogSkill, UsageLogAgent,
   LlmLog, LlmLogDetail, McpLog, McpLogDetail, SkillLog, AgentLog,
+  LlmLogSummary, LlmLogSummaryDetail, LlmLogSummaryFilters,
   LogListResult, LlmLogFilters, McpLogFilters, SkillLogFilters, AgentLogFilters,
 } from './types/usageLogs'
 export {
   getLlmLogs, getLlmLogById, getLlmLogFilters,
+  getLlmLogSummaries, getLlmLogSummaryById, getLlmLogSummaryFilters,
   getMcpLogs, getMcpLogById, getMcpLogFilters,
   getSkillLogs, getSkillLogFilters,
   getAgentLogs, getAgentLogFilters,
 } from './api/usageLogs'
-export type { LlmLogQuery, McpLogQuery, SkillLogQuery, AgentLogQuery } from './api/usageLogs'
+export type {
+  LlmLogQuery, LlmLogSummaryQuery, McpLogQuery, SkillLogQuery, AgentLogQuery,
+} from './api/usageLogs'
 export type {
   DashboardData, DashboardStatus, PendingItem, HourlyTrend, TrendPoint, ResourceSummary, RecentActivity, ServiceStatusItem, CostLeaderboardItem,
 } from './types/dashboard'

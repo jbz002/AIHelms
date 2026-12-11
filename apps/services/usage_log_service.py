@@ -11,7 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from exceptions import NotFoundError
-from models.db import Agent, AgentUsageLog, LlmCallLog, McpCallLog, SkillUsageLog
+from models.db import (
+    Agent,
+    AgentUsageLog,
+    LlmCallLog,
+    LlmCallSummary,
+    McpCallLog,
+    SkillUsageLog,
+)
 from repositories import usage_log_repo, user_repo
 from services.icon_url import resolve_icon_url
 from services.model_service import ANTHROPIC_MODEL_SUFFIX
@@ -111,6 +118,104 @@ async def get_llm_log(
     item["messages"] = log.messages if content_visible else None
     item["response"] = log.response if content_visible else None
     return item
+
+
+def _summary_preview(messages: list | None) -> str | None:
+    if not messages:
+        return None
+    preview = " ".join(str(messages[0]).split())
+    if not preview:
+        return None
+    return preview[:120] + ("…" if len(preview) > 120 else "")
+
+
+def _serialize_llm_summary(
+    summary: LlmCallSummary, users: dict, keys: dict, content_visible: bool
+) -> dict:
+    return {
+        "id": summary.id,
+        "last_request_id": summary.last_request_id,
+        "session_id": summary.session_id,
+        "user": users.get(summary.user_id) if summary.user_id else None,
+        "ai_key": keys.get(summary.ai_key_id) if summary.ai_key_id else None,
+        "model": summary.model,
+        "model_group": _display_model_group(summary.model_group),
+        "provider": summary.provider,
+        "started_at": _fmt_time(summary.started_at),
+        "ended_at": _fmt_time(summary.ended_at),
+        "request_count": summary.request_count,
+        "user_messages_preview": (
+            _summary_preview(summary.user_messages) if content_visible else None
+        ),
+        "content_hidden": not content_visible,
+    }
+
+
+async def list_llm_summaries(
+    session: AsyncSession,
+    page: int,
+    page_size: int,
+    content_visible: bool,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    user_id: int | None = None,
+    ai_key_id: int | None = None,
+    model: str | None = None,
+    session_id: str | None = None,
+) -> dict:
+    total = await usage_log_repo.count_llm_summaries(
+        session, start_time, end_time, user_id, ai_key_id, model, session_id
+    )
+    rows = await usage_log_repo.find_llm_summaries(
+        session,
+        page,
+        page_size,
+        start_time,
+        end_time,
+        user_id,
+        ai_key_id,
+        model,
+        session_id,
+    )
+    users = await usage_log_repo.load_users(session, [row.user_id for row in rows])
+    keys = await usage_log_repo.load_ai_keys(session, [row.ai_key_id for row in rows])
+    return {
+        "items": [
+            _serialize_llm_summary(row, users, keys, content_visible) for row in rows
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+async def get_llm_summary(
+    session: AsyncSession, summary_id: int, content_visible: bool
+) -> dict:
+    summary = await usage_log_repo.find_llm_summary_by_id(session, summary_id)
+    if not summary:
+        raise NotFoundError("llm_summary", summary_id)
+    users = await usage_log_repo.load_users(session, [summary.user_id])
+    keys = await usage_log_repo.load_ai_keys(session, [summary.ai_key_id])
+    item = _serialize_llm_summary(summary, users, keys, content_visible)
+    item["user_messages"] = summary.user_messages if content_visible else None
+    item["final_response"] = summary.final_response if content_visible else None
+    return item
+
+
+async def llm_summary_filters(session: AsyncSession) -> dict:
+    raw = await usage_log_repo.llm_summary_filters(session)
+    users = await usage_log_repo.load_users(session, raw["user_ids"])
+    keys = await usage_log_repo.load_ai_keys(session, raw["ai_key_ids"])
+    return {
+        "users": [users[u] for u in raw["user_ids"] if u in users],
+        "ai_keys": [keys[k] for k in raw["ai_key_ids"] if k in keys],
+        "models": raw["models"],
+        "user_key_pairs": [
+            {"user_id": user_id, "ai_key_id": ai_key_id}
+            for user_id, ai_key_id in raw["user_key_pairs"]
+        ],
+    }
 
 
 async def llm_filters(session: AsyncSession) -> dict:

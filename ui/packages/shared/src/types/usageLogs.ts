@@ -82,6 +82,34 @@ export interface LlmLogDetail extends LlmLog {
   response: unknown
 }
 
+export interface LlmLogSummary {
+  id: number
+  last_request_id: string
+  session_id: string | null
+  user: UsageLogUser | null
+  ai_key: UsageLogAiKey | null
+  model: string | null
+  model_group: string | null
+  provider: string | null
+  started_at: string
+  ended_at: string
+  request_count: number
+  user_messages_preview: string | null
+  content_hidden: boolean
+}
+
+export interface LlmLogSummaryDetail extends LlmLogSummary {
+  user_messages: string[] | null
+  final_response: string | null
+}
+
+export interface LlmLogSummaryFilters {
+  users: UsageLogUser[]
+  ai_keys: UsageLogAiKey[]
+  models: string[]
+  user_key_pairs: UsageLogUserKeyPair[]
+}
+
 export interface McpLog {
   id: number
   user: UsageLogUser | null

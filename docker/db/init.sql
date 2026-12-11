@@ -673,6 +673,31 @@ CREATE INDEX IF NOT EXISTS idx_llm_logs_model ON aihelms.llm_call_logs(model);
 CREATE INDEX IF NOT EXISTS idx_llm_logs_model_group ON aihelms.llm_call_logs(model_group);
 CREATE INDEX IF NOT EXISTS idx_llm_logs_provider_name ON aihelms.llm_call_logs(provider_name);
 CREATE INDEX IF NOT EXISTS idx_llm_logs_status ON aihelms.llm_call_logs(status);
+CREATE INDEX IF NOT EXISTS idx_llm_logs_session_started
+    ON aihelms.llm_call_logs(session_id, started_at);
+
+-- 超期 LLM 日志摘要：原始日志删除前保留「用户原话 + 最后一次模型输出」
+CREATE TABLE IF NOT EXISTS aihelms.llm_call_summaries (
+    id BIGSERIAL PRIMARY KEY,
+    last_request_id VARCHAR(500) UNIQUE NOT NULL,  -- 该摘要覆盖的最后一次请求，幂等键
+    session_id VARCHAR(100),
+    user_id BIGINT,
+    ai_key_id BIGINT,
+    model VARCHAR(128),
+    model_group VARCHAR(128),
+    provider VARCHAR(50),
+    started_at TIMESTAMPTZ NOT NULL,
+    ended_at TIMESTAMPTZ NOT NULL,
+    request_count INT NOT NULL DEFAULT 0,
+    user_messages JSONB NOT NULL DEFAULT '[]',
+    final_response TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_log_summaries_started_at
+    ON aihelms.llm_call_summaries(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_log_summaries_session
+    ON aihelms.llm_call_summaries(session_id);
 
 -- LiteLLM creates public."LiteLLM_SpendLogs" via its own migrations.
 -- The cursor index used by llm_log sync is managed by migration

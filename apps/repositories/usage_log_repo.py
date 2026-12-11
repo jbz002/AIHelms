@@ -15,6 +15,7 @@ from models.db import (
     Credential,
     Department,
     LlmCallLog,
+    LlmCallSummary,
     McpCallLog,
     McpServer,
     Model,
@@ -185,6 +186,137 @@ async def count_llm_logs(
 async def find_llm_log_by_id(session: AsyncSession, log_id: int) -> LlmCallLog | None:
     result = await session.execute(select(LlmCallLog).where(LlmCallLog.id == log_id))
     return result.scalar_one_or_none()
+
+
+def _summary_display_model():
+    return func.regexp_replace(
+        func.coalesce(LlmCallSummary.model_group, LlmCallSummary.model),
+        r"\(Anthropic\)$",
+        "",
+    )
+
+
+def _apply_llm_summary_filters(
+    stmt,
+    start_time,
+    end_time,
+    user_id,
+    ai_key_id,
+    model,
+    session_id,
+):
+    if start_time is not None:
+        stmt = stmt.where(LlmCallSummary.ended_at >= start_time)
+    if end_time is not None:
+        stmt = stmt.where(LlmCallSummary.ended_at <= end_time)
+    if user_id is not None:
+        stmt = stmt.where(LlmCallSummary.user_id == user_id)
+    if ai_key_id is not None:
+        stmt = stmt.where(LlmCallSummary.ai_key_id == ai_key_id)
+    if model:
+        stmt = stmt.where(_summary_display_model() == model)
+    if session_id:
+        stmt = stmt.where(LlmCallSummary.session_id == session_id)
+    return stmt
+
+
+async def find_llm_summaries(
+    session: AsyncSession,
+    page: int,
+    page_size: int,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    user_id: int | None = None,
+    ai_key_id: int | None = None,
+    model: str | None = None,
+    session_id: str | None = None,
+) -> list[LlmCallSummary]:
+    stmt = select(LlmCallSummary).order_by(LlmCallSummary.ended_at.desc())
+    stmt = _apply_llm_summary_filters(
+        stmt, start_time, end_time, user_id, ai_key_id, model, session_id
+    )
+    offset = (page - 1) * page_size
+    result = await session.execute(stmt.limit(page_size).offset(offset))
+    return list(result.scalars().all())
+
+
+async def count_llm_summaries(
+    session: AsyncSession,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    user_id: int | None = None,
+    ai_key_id: int | None = None,
+    model: str | None = None,
+    session_id: str | None = None,
+) -> int:
+    stmt = select(func.count(LlmCallSummary.id))
+    stmt = _apply_llm_summary_filters(
+        stmt, start_time, end_time, user_id, ai_key_id, model, session_id
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one()
+
+
+async def find_llm_summary_by_id(
+    session: AsyncSession, summary_id: int
+) -> LlmCallSummary | None:
+    result = await session.execute(
+        select(LlmCallSummary).where(LlmCallSummary.id == summary_id)
+    )
+    return result.scalar_one_or_none()
+
+
+async def llm_summary_filters(session: AsyncSession) -> dict:
+    user_ids = (
+        (
+            await session.execute(
+                select(distinct(LlmCallSummary.user_id)).where(
+                    LlmCallSummary.user_id.isnot(None)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    key_ids = (
+        (
+            await session.execute(
+                select(distinct(LlmCallSummary.ai_key_id)).where(
+                    LlmCallSummary.ai_key_id.isnot(None)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    display_model = _summary_display_model()
+    models = (
+        (
+            await session.execute(
+                select(distinct(display_model))
+                .where(display_model.isnot(None))
+                .order_by(display_model)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    user_key_pairs = (
+        await session.execute(
+            select(LlmCallSummary.user_id, LlmCallSummary.ai_key_id)
+            .where(
+                LlmCallSummary.user_id.isnot(None),
+                LlmCallSummary.ai_key_id.isnot(None),
+            )
+            .distinct()
+        )
+    ).all()
+    return {
+        "user_ids": list(user_ids),
+        "ai_key_ids": list(key_ids),
+        "models": [m for m in models if m],
+        "user_key_pairs": user_key_pairs,
+    }
 
 
 async def llm_log_filters(session: AsyncSession) -> dict:
