@@ -107,6 +107,41 @@ async def find_user_by_aihub_user_id(
     return result.scalar_one_or_none()
 
 
+async def _upgrade_placeholder_fields(
+    session: AsyncSession, user: User, username: str, email: str
+) -> None:
+    """历史占位建档的用户拿到真实资料时，在无冲突前提下升级用户名与邮箱。"""
+    if (
+        user.username.startswith("aihub_")
+        and username
+        and not username.startswith("aihub_")
+        and username != user.username
+        and await find_user_by_username(session, username) is None
+    ):
+        user.username = username
+    if (
+        user.email.endswith("@aihub.local")
+        and email
+        and not email.endswith("@aihub.local")
+        and email != user.email
+        and await find_user_by_email(session, email) is None
+    ):
+        user.email = email
+
+
+async def _ensure_default_user_role(session: AsyncSession, user_id: int) -> None:
+    existing_role = await session.execute(
+        select(UserRole.id).where(UserRole.user_id == user_id).limit(1)
+    )
+    if existing_role.scalar_one_or_none() is not None:
+        return
+    role = await session.execute(select(Role).where(Role.name == "user"))
+    default_role = role.scalar_one_or_none()
+    if default_role is not None:
+        session.add(UserRole(user_id=user_id, role_id=default_role.id))
+        await session.flush()
+
+
 async def upsert_user_from_aihub(
     session: AsyncSession,
     *,
@@ -117,23 +152,27 @@ async def upsert_user_from_aihub(
     aihub_department_id: str | None,
     phone: str = "",
 ) -> User:
-    """按 aihub_user_id 查/建本地用户档案。SSO 登录与集成占位两条路共用，不写密码。
+    """按 aihub_user_id 查/建本地用户档案。SSO 登录与集成建档两条路共用，不写密码。
 
-    绑定顺序：先 aihub_user_id（SSO 回访），再 username（首次登录复用本地同名账号，
-    如本地 admin），都没有则新建。已绑定时不覆盖 email/username，避免 unique 冲突。
-    新建或当前无角色时绑默认 user 角色，保证列表/编辑/权限一致；部门中间表不碰。
-
-    ⚠️ 按 username 复用意味着**调用方合成的用户名必须对每个 AI Hub 用户唯一**——
-    占位建档用完整 id（`aihub_<完整 id>`），不要截断（见 integration_service）。
+    绑定顺序：先 aihub_user_id（回访），再未绑定 aihub_user_id 的本地同名账号
+    （如本地 admin），都没有则新建；若同名已被其他 AI Hub 用户占用则回退完整占位名。
+    已绑定时仅升级占位用户名/邮箱，不覆盖已确定的真实值，避免 unique 冲突。
     """
     user = await find_user_by_aihub_user_id(session, aihub_user_id)
+    create_username = username
     if user is None:
-        result = await session.execute(select(User).where(User.username == username))
-        user = result.scalar_one_or_none()
+        candidate = await find_user_by_username(session, username)
+        if candidate is not None and candidate.aihub_user_id is None:
+            user = candidate
+        elif candidate is not None:
+            create_username = f"aihub_{aihub_user_id}"
     if user is None:
+        create_email = email
+        if await find_user_by_email(session, create_email) is not None:
+            create_email = f"{aihub_user_id}@aihub.local"
         user = User(
-            username=username,
-            email=email,
+            username=create_username,
+            email=create_email,
             hashed_password="!",
             display_name=display_name,
             phone=phone,
@@ -143,24 +182,18 @@ async def upsert_user_from_aihub(
         )
         session.add(user)
     else:
-        user.display_name = display_name
+        if display_name:
+            user.display_name = display_name
         if user.aihub_user_id is None:
             user.aihub_user_id = aihub_user_id
         if aihub_department_id is not None:
             user.aihub_department_id = aihub_department_id
         if phone:
             user.phone = phone
+        await _upgrade_placeholder_fields(session, user, username, email)
     await session.flush()
     await session.refresh(user)
-    existing_role = await session.execute(
-        select(UserRole.id).where(UserRole.user_id == user.id).limit(1)
-    )
-    if existing_role.scalar_one_or_none() is None:
-        role = await session.execute(select(Role).where(Role.name == "user"))
-        default_role = role.scalar_one_or_none()
-        if default_role is not None:
-            session.add(UserRole(user_id=user.id, role_id=default_role.id))
-            await session.flush()
+    await _ensure_default_user_role(session, user.id)
     return user
 
 

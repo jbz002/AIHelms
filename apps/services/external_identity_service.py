@@ -6,6 +6,7 @@
 3. 都没有 → 新建用户并绑定。
 """
 
+import hashlib
 import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,20 +14,42 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.db import User
 from repositories import user_external_identity_repo, user_repo
 
+_SAFE_ASCII_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
 
 def safe_local_id(external_id: str) -> str:
     """把外部 id 转成可放进 username/email 的字符集，避免非法字符入库。"""
     return re.sub(r"[^A-Za-z0-9_.-]", "_", external_id)
 
 
+def _stable_id_slug(external_id: str, max_len: int = 16) -> str:
+    """生成稳定的纯 ASCII 标识段；含非 ASCII（如中文姓名）或超长时改用短哈希避免撞名。"""
+    if (
+        _SAFE_ASCII_RE.fullmatch(external_id)
+        and len(external_id) <= max_len
+        and any(ch.isalnum() for ch in external_id)
+    ):
+        return external_id
+    return hashlib.sha256(external_id.encode("utf-8")).hexdigest()[: min(12, max_len)]
+
+
 async def unique_username(
     session: AsyncSession, base: str, external_id: str, prefix: str
 ) -> str:
-    candidate = (base or f"{prefix}_{safe_local_id(external_id)[:16]}")[:64]
+    candidate = (base or f"{prefix}_{_stable_id_slug(external_id, 16)}")[:64]
     if await user_repo.find_user_by_username(session, candidate) is None:
         return candidate
-    suffix = safe_local_id(external_id)[:8]
-    return f"{candidate[: 64 - len(suffix) - 1]}_{suffix}"
+    digest = hashlib.sha256(f"{prefix}:{external_id}".encode("utf-8")).hexdigest()[:8]
+    fallback = f"{candidate[: 64 - len(digest) - 1]}_{digest}"
+    if await user_repo.find_user_by_username(session, fallback) is None:
+        return fallback
+    seq = 2
+    while True:
+        suffix = f"_{digest}_{seq}"
+        numbered = f"{candidate[: 64 - len(suffix)]}{suffix}"
+        if await user_repo.find_user_by_username(session, numbered) is None:
+            return numbered
+        seq += 1
 
 
 async def resolve_user(
@@ -59,7 +82,7 @@ async def resolve_user(
         user = User(
             username=await unique_username(session, username, external_id, provider),
             email=email
-            or f"{provider}_{safe_local_id(external_id)[:32]}@{local_email_domain}",
+            or f"{provider}_{_stable_id_slug(external_id, 32)}@{local_email_domain}",
             hashed_password="!",
             display_name=display_name,
             is_active=True,

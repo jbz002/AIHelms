@@ -218,3 +218,14 @@ async def test_enforce_litellm_failure_leaves_state_behind(monkeypatch) -> None:
 
     assert session.updates == []
     assert session.rollbacks == 1
+
+
+# --- _effective_rebuild_days ---
+
+
+def test_effective_rebuild_days_respects_retention_window() -> None:
+    assert efficiency_tasks.ROLLING_REBUILD_DAYS == 7
+    assert efficiency_tasks._effective_rebuild_days(40) == 7
+    assert efficiency_tasks._effective_rebuild_days(5) == 4
+    assert efficiency_tasks._effective_rebuild_days(1) == 1
+    assert efficiency_tasks._effective_rebuild_days(0) == 7

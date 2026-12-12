@@ -106,6 +106,7 @@ def _stub_provision(monkeypatch):
 def _configure_aihub(monkeypatch):
     monkeypatch.setattr(settings, "ai_hub_url", "http://aihub-test:30080")
     monkeypatch.setattr(settings, "ai_hub_app_code", "aihelms")
+    monkeypatch.setattr(settings, "ai_hub_app_key", "")
 
 
 @pytest.fixture(autouse=True)

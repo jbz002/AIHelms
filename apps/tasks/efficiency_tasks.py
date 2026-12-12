@@ -12,13 +12,22 @@ from decimal import Decimal
 from sqlalchemy import text
 
 from celery_app import celery_app
+from core.config import settings
 from core.database import get_worker_session_factory
 from models.db import SyncState
 
 logger = logging.getLogger(__name__)
 
 SYNC_KEY = "cost_summary_daily"
-ROLLING_REBUILD_DAYS = 60
+ROLLING_REBUILD_DAYS = 7
+
+
+def _effective_rebuild_days(retention_days: int) -> int:
+    """滚动重建窗口不得覆盖已按保留期清理掉的历史日志日期。"""
+    if retention_days > 0:
+        return max(1, min(ROLLING_REBUILD_DAYS, retention_days - 1))
+    return ROLLING_REBUILD_DAYS
+
 
 # 自然周窗口起点:北京时间周一 00:00。prod DB 会话时区为 UTC,须显式转换
 WEEK_WINDOW_START_SQL = "date_trunc('week', NOW() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'"
@@ -62,7 +71,8 @@ async def _aggregate() -> None:
             if not has_summary and earliest_ts:
                 rebuild_start = earliest_ts.date()
             else:
-                rebuild_start = (now - timedelta(days=ROLLING_REBUILD_DAYS)).date()
+                rebuild_days = _effective_rebuild_days(settings.llm_log_retention_days)
+                rebuild_start = (now - timedelta(days=rebuild_days)).date()
 
             # cost_summary_daily 是平台日志的派生汇总。滚动窗口重建可以修复漏聚合，
             # 不修改 llm_call_logs / mcp_call_logs 等业务源数据。
