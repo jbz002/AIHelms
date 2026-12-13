@@ -91,3 +91,51 @@ bash dev/deploy-prod.sh        # tar over ssh 同步源码 → buildx build aihe
 ```
 
 不涉及 nginx / openresty 模板，无需带参数。无迁移，重建即生效。
+
+## 发版与线上验证（2026-12-13）
+
+### 提交
+
+- 提交号：`ae5dea4` `fix(user): 删除用户时级联清理角色/部门/项目关联，修复 500`
+- 已推送 GitHub fork：`git push origin main`（本机 git 走的 127.0.0.1:7890 代理 TLS 握手失败，本次用 `git -c http.proxy= -c https.proxy= push origin main` 直连完成）
+
+### 发版
+
+- 时间：2026-12-13 21:15 +0800，命令 `bash dev/deploy-prod.sh`（tar over ssh → buildx build → `compose up -d --force-recreate aihelms`），无迁移、未动 nginx / openresty
+- 镜像（前）：`aihelms:prod` = `b3c1c3364f60`（2026-12-12 10:07:19），已打回滚标签 `aihelms:rollback-20261213-userdelete`
+- 镜像（后）：`aihelms:prod` = `bf69951c4d87`（2026-12-13 21:15:08）
+- 数据库备份：`/home/ai/backups/pre-user-delete-cascade-20261213.dump`（689 MB，`pg_restore --list` 校验 158 个 TABLE DATA / 1267 TOC）
+
+### 验证结果
+
+| 项 | 结果 |
+|---|---|
+| `GET /api/health`（30720） | 200 |
+| 未认证 `GET /api/v1/users` | 401 |
+| 管理 JWT `GET /api/v1/users` | 200，`total=49` |
+| LiteLLM readiness（30711 `/health/readiness`） | 200 |
+| 镜像内新代码 | `/app/apps/models/db.py` 可见 5 处 `cascade="all, delete-orphan"`（3 处本次新增 + 2 处既有） |
+| nginx 30700 / openresty 30710 | 200 / 401（未带凭证，符合预期） |
+| 发版后容器日志 | 无 error / exception / 500 |
+
+### 临时用户端到端（未动任何真实用户）
+
+1. 管理接口 `POST /api/v1/users` 创建 `tmp_del_check_20261213`（id=81，display_name `tmp_del_check 20261213`），挂 1 个部门；创建成功（200），用户总数 49 → 50
+2. 创建接口按既有的 `provision_user_resources` 自动建了 LiteLLM 用户 `aihelms_user_81` 与个人主 Key（id=72）——本次验证不需要，先用 `DELETE /api/v1/ai-keys/72` 删掉（200），避免命中「本人创建 AI Key」的既有 409 检查
+3. `PUT /api/v1/users/81/roles` 首次误挂 `admin` 角色（role_id=2），删除返回 409「不能删除管理员账户」（符合既有语义）；改挂 `user` 角色（role_id=4）后 `is_admin=false`
+4. `DELETE /api/v1/users/81` → **200「用户删除成功」**
+5. 复核：用户总数回到 **49**；`users` / `user_departments` / `user_roles` / `user_projects` / `ai_keys`(owner) 该用户相关行均为 0
+6. 联动清理核对：`LiteLLM_UserTable(aihelms_user_81)` / `LiteLLM_VerificationToken(aihelms_user_81)` / `model_user_visibility` / `user_external_identities` 均 0 行，无残留
+
+验证用的管理 JWT 只在容器内进程内签发使用，未落盘、未打印；临时脚本已删除。
+
+### 遗留（本次未修）
+
+- `ai_keys` 行不随用户删除（本次是先手动删掉临时 Key 才走通删除；真实用户仍受「本人创建的 Key」409 限制）
+- `efficiency_reports.created_by` NO ACTION 外键仍会阻断删用户（另案）
+
+### 回滚
+
+```
+ssh prod 'docker tag aihelms:rollback-20261213-userdelete aihelms:prod && cd /home/ai/aihelms/AIHelms && docker compose -p aihelms -f docker-compose.prod.yml up -d --force-recreate aihelms'
+```
