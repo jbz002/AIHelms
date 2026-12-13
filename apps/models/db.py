@@ -49,14 +49,26 @@ class User(Base):
         server_default=func.now(), onupdate=func.now()
     )
 
+    # 关联行随用户删除：passive_deletes=True 只对未加载的子对象生效，
+    # lazy="selectin" 已把关联行加载进 Session，缺 delete 级联时 ORM 会把
+    # user_id 置 NULL，撞 NOT NULL 约束导致删用户 500
     roles: Mapped[list["UserRole"]] = relationship(
-        back_populates="user", lazy="selectin", passive_deletes=True
+        back_populates="user",
+        lazy="selectin",
+        passive_deletes=True,
+        cascade="all, delete-orphan",
     )
     departments: Mapped[list["UserDepartment"]] = relationship(
-        back_populates="user", lazy="selectin", passive_deletes=True
+        back_populates="user",
+        lazy="selectin",
+        passive_deletes=True,
+        cascade="all, delete-orphan",
     )
     projects: Mapped[list["UserProject"]] = relationship(
-        back_populates="user", lazy="selectin", passive_deletes=True
+        back_populates="user",
+        lazy="selectin",
+        passive_deletes=True,
+        cascade="all, delete-orphan",
     )
 
 
